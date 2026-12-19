@@ -225,3 +225,28 @@ def test_translucency_sigmoid_and_cli_args() -> None:
     assert "-no-translucency" in args_off
 
 
+def test_wander_config_and_cli_args() -> None:
+    sock = Path("/run/user/1000/oneko.sock")
+    cfg = oneko_gui.sanitize_config({})
+    assert cfg["wander_enabled"] is True
+    assert cfg["wander_min_sec"] == 30
+    assert cfg["wander_max_sec"] == 90
+    assert cfg["wander_radius"] == 450
+
+    # Clamp max >= min
+    clamped = oneko_gui.sanitize_config({"wander_min_sec": 60, "wander_max_sec": 10})
+    assert clamped["wander_max_sec"] == 60
+
+    args = oneko_gui.build_oneko_args(cfg, sock)
+    assert "-wander" in args
+    assert args[args.index("-wander-min") + 1] == "30"
+    assert args[args.index("-wander-max") + 1] == "90"
+    assert args[args.index("-wander-radius") + 1] == "450"
+
+    off_args = oneko_gui.build_oneko_args(
+        oneko_gui.sanitize_config({"wander_enabled": False}), sock
+    )
+    assert "-no-wander" in off_args
+
+
+

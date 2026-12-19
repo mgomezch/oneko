@@ -103,6 +103,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_distance": 0,
     "max_distance_mode": "off",  # "off" | "comfort" | "attention" | "leash"
     "persistent_sleep": False,
+    "wander_enabled": True,
+    "wander_min_sec": 30,
+    "wander_max_sec": 90,
+    "wander_radius": 450,
     "offset_x": 0,
     "offset_y": 0,
     "follow_mode": "cursor",  # "cursor" | "focus" | "window_name"
@@ -253,6 +257,10 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if out["max_distance_mode"] not in ("off", "comfort", "attention", "leash"):
         out["max_distance_mode"] = "off"
     out["persistent_sleep"] = bool(out["persistent_sleep"])
+    out["wander_enabled"] = bool(out["wander_enabled"])
+    out["wander_min_sec"] = max(1, min(3600, int(out["wander_min_sec"])))
+    out["wander_max_sec"] = max(out["wander_min_sec"], min(3600, int(out["wander_max_sec"])))
+    out["wander_radius"] = max(0, min(5000, int(out["wander_radius"])))
     out["offset_x"] = max(-500, min(500, int(out["offset_x"])))
     out["offset_y"] = max(-500, min(500, int(out["offset_y"])))
     if out["follow_mode"] not in ("cursor", "focus", "window_name"):
@@ -326,6 +334,20 @@ def build_oneko_args(
         args.extend(["-max-distance-mode", str(cfg["max_distance_mode"])])
     if cfg["persistent_sleep"]:
         args.append("-persistent-sleep")
+    if cfg["wander_enabled"]:
+        args.extend(
+            [
+                "-wander",
+                "-wander-min",
+                str(cfg["wander_min_sec"]),
+                "-wander-max",
+                str(cfg["wander_max_sec"]),
+                "-wander-radius",
+                str(cfg["wander_radius"]),
+            ]
+        )
+    else:
+        args.append("-no-wander")
     if cfg["nocursor"]:
         args.append("-nocursor")
     if cfg["translucency_enabled"]:
@@ -657,8 +679,18 @@ class OnekoController(QObject):
             f"{1 if self.config['persistent_sleep'] else 0}"
         )
         self._send_translucency_config(self.config)
+        self._send_wander_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def _send_wander_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"WANDER_CONFIG "
+            f"{1 if cfg['wander_enabled'] else 0} "
+            f"{int(cfg['wander_min_sec'])} "
+            f"{int(cfg['wander_max_sec'])} "
+            f"{int(cfg['wander_radius'])}"
+        )
 
     def _send_translucency_config(self, cfg: Dict[str, Any]) -> None:
         self._send_command(
@@ -756,8 +788,18 @@ class OnekoController(QObject):
             f"{1 if self.config['persistent_sleep'] else 0}"
         )
         self._send_translucency_config(self.config)
+        self._send_wander_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def _send_wander_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"WANDER_CONFIG "
+            f"{1 if cfg['wander_enabled'] else 0} "
+            f"{int(cfg['wander_min_sec'])} "
+            f"{int(cfg['wander_max_sec'])} "
+            f"{int(cfg['wander_radius'])}"
+        )
 
     def _send_translucency_config(self, cfg: Dict[str, Any]) -> None:
         self._send_command(
@@ -794,6 +836,10 @@ class OnekoController(QObject):
             "close_range",
             "fade_start_enabled",
             "fade_start_range",
+            "wander_enabled",
+            "wander_min_sec",
+            "wander_max_sec",
+            "wander_radius",
             "snooze_until",
         }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
@@ -812,6 +858,7 @@ class OnekoController(QObject):
                 f"{1 if clean['persistent_sleep'] else 0}"
             )
             self._send_translucency_config(clean)
+            self._send_wander_config(clean)
             self.state_changed.emit()
         else:
             self.restart_child()
@@ -1396,6 +1443,51 @@ class SettingsDialog(QDialog):
         chase_form.addRow("", self._persist_sleep_check)
 
         layout.addWidget(chase_group)
+
+        # Periodic autonomous wandering
+        wander_group = QGroupBox("Periodic wandering")
+        wander_form = QFormLayout(wander_group)
+        wander_form.setSpacing(8)
+
+        self._wander_check = QCheckBox(
+            "Periodically wake up from sleep and walk around"
+        )
+        self._wander_check.toggled.connect(self._on_wander_ui_changed)
+        wander_form.addRow("", self._wander_check)
+
+        wander_int_row = QWidget()
+        wander_int_layout = QHBoxLayout(wander_int_row)
+        wander_int_layout.setContentsMargins(0, 0, 0, 0)
+        self._wander_min_spin = QSpinBox()
+        self._wander_min_spin.setRange(1, 3600)
+        self._wander_min_spin.setSingleStep(5)
+        self._wander_min_spin.setSuffix(" s")
+        self._wander_min_spin.valueChanged.connect(self._on_wander_min_changed)
+
+        self._wander_max_spin = QSpinBox()
+        self._wander_max_spin.setRange(1, 3600)
+        self._wander_max_spin.setSingleStep(5)
+        self._wander_max_spin.setSuffix(" s")
+        self._wander_max_spin.valueChanged.connect(self._on_wander_max_changed)
+
+        wander_int_layout.addWidget(QLabel("Between"))
+        wander_int_layout.addWidget(self._wander_min_spin)
+        wander_int_layout.addWidget(QLabel("and"))
+        wander_int_layout.addWidget(self._wander_max_spin)
+        wander_int_layout.addStretch(1)
+        wander_form.addRow("Sleep interval:", wander_int_row)
+
+        self._wander_radius_spin = QSpinBox()
+        self._wander_radius_spin.setRange(0, 5000)
+        self._wander_radius_spin.setSingleStep(25)
+        self._wander_radius_spin.setSuffix(" px")
+        self._wander_radius_spin.setSpecialValueText("0 px (anywhere on screen)")
+        self._wander_radius_spin.setToolTip(
+            "Maximum distance from the cat's current spot for a stroll (0 = whole screen)."
+        )
+        wander_form.addRow("Max stroll distance:", self._wander_radius_spin)
+
+        layout.addWidget(wander_group)
         layout.addStretch(1)
         return page
 
@@ -1521,6 +1613,20 @@ class SettingsDialog(QDialog):
         }
         self._max_mode_hint.setText(hints.get(mode, ""))
 
+    def _on_wander_ui_changed(self) -> None:
+        en = self._wander_check.isChecked()
+        self._wander_min_spin.setEnabled(en)
+        self._wander_max_spin.setEnabled(en)
+        self._wander_radius_spin.setEnabled(en)
+
+    def _on_wander_min_changed(self, value: int) -> None:
+        if self._wander_max_spin.value() < value:
+            self._wander_max_spin.setValue(value)
+
+    def _on_wander_max_changed(self, value: int) -> None:
+        if self._wander_min_spin.value() > value:
+            self._wander_min_spin.setValue(value)
+
     def load_from_config(self, cfg: Dict[str, Any]) -> None:
         idx = self._char_combo.findData(cfg["character"])
         self._char_combo.setCurrentIndex(max(0, idx))
@@ -1544,6 +1650,15 @@ class SettingsDialog(QDialog):
         self._max_dist_spin.setValue(int(cfg["max_distance"]))
         self._on_max_mode_changed()
         self._persist_sleep_check.setChecked(bool(cfg["persistent_sleep"]))
+        self._wander_check.setChecked(bool(cfg["wander_enabled"]))
+        self._wander_min_spin.blockSignals(True)
+        self._wander_max_spin.blockSignals(True)
+        self._wander_min_spin.setValue(int(cfg["wander_min_sec"]))
+        self._wander_max_spin.setValue(int(cfg["wander_max_sec"]))
+        self._wander_min_spin.blockSignals(False)
+        self._wander_max_spin.blockSignals(False)
+        self._wander_radius_spin.setValue(int(cfg["wander_radius"]))
+        self._on_wander_ui_changed()
         self._offset_x_spin.setValue(int(cfg["offset_x"]))
         self._offset_y_spin.setValue(int(cfg["offset_y"]))
 
@@ -1592,6 +1707,10 @@ class SettingsDialog(QDialog):
                 "max_distance": self._max_dist_spin.value(),
                 "max_distance_mode": self._max_mode_combo.currentData(),
                 "persistent_sleep": self._persist_sleep_check.isChecked(),
+                "wander_enabled": self._wander_check.isChecked(),
+                "wander_min_sec": self._wander_min_spin.value(),
+                "wander_max_sec": self._wander_max_spin.value(),
+                "wander_radius": self._wander_radius_spin.value(),
                 "offset_x": self._offset_x_spin.value(),
                 "offset_y": self._offset_y_spin.value(),
                 "follow_mode": self._follow_combo.currentData(),

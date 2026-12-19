@@ -94,6 +94,14 @@ Bool    FadeStartEnabled = True;           /* optional smooth sigmoid ramp range
 int     FadeStartRange = 360;              /* px: sigmoid ramp begins here */
 unsigned char CurrentAlpha = 255;
 unsigned char LastAppliedX11Alpha = 255;
+Bool    WanderEnabled = True;              /* periodically wake from sleep and stroll */
+int     WanderMinSec = 30;                 /* min sleep seconds before wandering */
+int     WanderMaxSec = 90;                 /* max sleep seconds before wandering */
+int     WanderRadius = 450;                /* max stroll radius in px (0 = whole screen) */
+Bool    Wandering = False;                 /* currently strolling to a wander target */
+int     WanderTargetX = 0;
+int     WanderTargetY = 0;
+long long NextWanderUsec = 0;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
@@ -1117,6 +1125,121 @@ ComputeCurrentAlpha(void)
 }
 
 static void RefreshAlphaNow(void);
+static Bool IsOutputFullscreen(const char *name);
+static Bool RectsIntersect(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh);
+
+static void
+ScheduleNextWander(void)
+{
+    if (!WanderEnabled) {
+        NextWanderUsec = 0;
+        return;
+    }
+    int minS = WanderMinSec < 1 ? 1 : WanderMinSec;
+    int maxS = WanderMaxSec < minS ? minS : WanderMaxSec;
+    double u = (double)rand() / ((double)RAND_MAX + 1.0);
+    double waitSec = (double)minS + u * (double)(maxS - minS);
+    NextWanderUsec = MonotonicUsec() + (long long)(waitSec * 1000000.0);
+}
+
+static Bool
+PointOnFullscreenMonitor(int x, int y, int catW, int catH)
+{
+    if (!HideOnFullscreen || !ExternalFullscreenSource || NumFullscreenOutputs == 0) {
+        return False;
+    }
+    for (int i = 0; i < NumMonitors; i++) {
+        if (IsOutputFullscreen(Monitors[i].name)) {
+            if (RectsIntersect(x, y, catW, catH,
+                               Monitors[i].x, Monitors[i].y,
+                               Monitors[i].width, Monitors[i].height)) {
+                return True;
+            }
+        }
+    }
+    return False;
+}
+
+static Bool
+PickWanderTarget(int *outX, int *outY)
+{
+    int catW = BITMAP_WIDTH * ScaleFactor;
+    int catH = BITMAP_HEIGHT * ScaleFactor;
+    int margin = 24;
+    int minX = DeskMinX + margin;
+    int minY = DeskMinY + margin;
+    int maxX = DeskMaxX - catW - margin;
+    int maxY = DeskMaxY - catH - margin;
+    if (maxX <= minX) { minX = DeskMinX; maxX = DeskMaxX - catW; }
+    if (maxY <= minY) { minY = DeskMinY; maxY = DeskMaxY - catH; }
+    if (maxX < minX || maxY < minY) {
+        return False;
+    }
+
+    double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+    int bestX = NekoX, bestY = NekoY;
+    int bestScore = -1000000;
+    Bool found = False;
+
+    for (int attempt = 0; attempt < 24; attempt++) {
+        int cx, cy;
+        if (WanderRadius > 0) {
+            double angle = ((double)rand() / ((double)RAND_MAX + 1.0)) * 6.28318530718;
+            double minR = (double)WanderRadius * 0.3;
+            if (minR > 90.0) minR = 90.0;
+            double r = minR + ((double)rand() / ((double)RAND_MAX + 1.0)) * ((double)WanderRadius - minR);
+            cx = NekoX + (int)round(cos(angle) * r);
+            cy = NekoY + (int)round(sin(angle) * r);
+            cx = ClampInt(cx, minX, maxX);
+            cy = ClampInt(cy, minY, maxY);
+        } else {
+            cx = minX + (maxX > minX ? rand() % (maxX - minX + 1) : 0);
+            cy = minY + (maxY > minY ? rand() % (maxY - minY + 1) : 0);
+        }
+
+        double travel = hypot((double)(cx - NekoX), (double)(cy - NekoY));
+        if (travel < 24.0) {
+            continue;
+        }
+        if (PointOnFullscreenMonitor(cx, cy, catW, catH)) {
+            continue;
+        }
+
+        int score = 100;
+        if (ExternalPointerValid || HaveRawMouse) {
+            double ax = (double)cx + (double)catW * 0.5;
+            double ay = (double)cy + (double)catH;
+            double dCur = hypot((double)MouseX - ax, (double)MouseY - ay);
+            if (MinDistance > 0 && dCur < (double)MinDistance + 30.0) {
+                score -= 200;
+            }
+            if (MaxDistance > 0 && (MaxDistanceMode == MAX_DIST_COMFORT || MaxDistanceMode == MAX_DIST_LEASH)
+                && dCur > effMax - 30.0) {
+                score -= 150;
+            }
+        }
+        if (travel >= 80.0) {
+            score += 20;
+        }
+
+        if (!found || score > bestScore) {
+            bestScore = score;
+            bestX = cx;
+            bestY = cy;
+            found = True;
+            if (score >= 120) {
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        return False;
+    }
+    *outX = bestX;
+    *outY = bestY;
+    return True;
+}
 
 static const char *
 MaxDistanceModeName(int mode)
@@ -1530,6 +1653,23 @@ HandleControlCommand(int fd, char *line)
         } else {
             SendReply(fd, "ERR invalid TRANSLUCENCY_CONFIG\n");
         }
+    } else if (strncmp(line, "WANDER_CONFIG ", 14) == 0) {
+        int en = 1, minS = 30, maxS = 90, rad = 450;
+        if (sscanf(line + 14, "%d %d %d %d", &en, &minS, &maxS, &rad) == 4) {
+            WanderEnabled = en ? True : False;
+            WanderMinSec = ClampInt(minS, 1, 86400);
+            WanderMaxSec = ClampInt(maxS, WanderMinSec, 86400);
+            WanderRadius = ClampInt(rad, 0, 10000);
+            if (!WanderEnabled) {
+                Wandering = False;
+                NextWanderUsec = 0;
+            } else if (NekoState == NEKO_SLEEP) {
+                ScheduleNextWander();
+            }
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR invalid WANDER_CONFIG\n");
+        }
     } else if (strncmp(line, "POINTER ", 8) == 0) {
         int px = 0, py = 0;
         if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
@@ -1572,7 +1712,7 @@ HandleControlCommand(int fd, char *line)
         }
         char reply[1024];
         snprintf(reply, sizeof(reply),
-                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d monitors=%d fs_outputs=%s\n",
                  UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
@@ -1588,6 +1728,8 @@ HandleControlCommand(int fd, char *line)
                  MaxDistanceModeName(MaxDistanceMode),
                  PersistentSleep ? 1 : 0,
                  (unsigned int)ComputeCurrentAlpha(),
+                 Wandering ? 1 : 0,
+                 WanderEnabled ? 1 : 0,
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -1711,6 +1853,10 @@ SetNekoState(SetValue)
         || SetValue == NEKO_U_TOGI || SetValue == NEKO_D_TOGI
         || SetValue == NEKO_L_TOGI || SetValue == NEKO_R_TOGI) {
         MoveIntent = MOVE_INTENT_IDLE;
+        Wandering = False;
+    }
+    if (SetValue == NEKO_SLEEP) {
+        ScheduleNextWander();
     }
 
     NekoState = SetValue;
@@ -2195,6 +2341,51 @@ CalcDxDy()
 
     double deadband = (MinDistance > 0) ? 2.0 : 0.0;
 
+    if (Wandering) {
+        double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+        Bool mouseMoved = !((PrevMouseX >= MouseX - IdleSpace
+                             && PrevMouseX <= MouseX + IdleSpace) &&
+                            (PrevMouseY >= MouseY - IdleSpace
+                             && PrevMouseY <= MouseY + IdleSpace) &&
+                            (PrevTarget == theTarget));
+        Bool interrupt = False;
+        if (MinDistance > 0 && Length < (double)MinDistance - deadband) {
+            interrupt = True;
+        } else if (MaxDistance > 0
+                   && (MaxDistanceMode == MAX_DIST_COMFORT || MaxDistanceMode == MAX_DIST_LEASH)
+                   && Length > effMax) {
+            interrupt = True;
+        } else if (HaveRawMouse && CheckPointerTouchCat(PrevRawMouseX, PrevRawMouseY, RawMouseX, RawMouseY)) {
+            interrupt = True;
+        } else if (!PersistentSleep && MaxDistanceMode != MAX_DIST_COMFORT && mouseMoved
+                   && (MaxDistanceMode != MAX_DIST_ATTENTION || MaxDistance <= 0 || Length <= (double)MaxDistance)) {
+            interrupt = True;
+        }
+
+        if (interrupt) {
+            Wandering = False;
+        } else {
+            double wx = (double)(WanderTargetX - NekoX);
+            double wy = (double)(WanderTargetY - NekoY);
+            double wLen = hypot(wx, wy);
+            double strollSpeed = NekoSpeed * 0.75;
+            if (strollSpeed < 2.0) {
+                strollSpeed = NekoSpeed;
+            }
+            if (wLen < 2.0) {
+                Wandering = False;
+                NekoMoveDx = NekoMoveDy = 0;
+            } else if (wLen <= strollSpeed) {
+                NekoMoveDx = WanderTargetX - NekoX;
+                NekoMoveDy = WanderTargetY - NekoY;
+            } else {
+                NekoMoveDx = (int)round((strollSpeed * wx) / wLen);
+                NekoMoveDy = (int)round((strollSpeed * wy) / wLen);
+            }
+            return;
+        }
+    }
+
     if (MinDistance > 0 && Length < (double)MinDistance - deadband) {
         /* Cursor is inside personal space: flee away from the cursor until >= MinDistance. */
         MoveIntent = MOVE_INTENT_FLEEING;
@@ -2347,6 +2538,18 @@ NekoThinkDraw()
         if (IsNekoMoveStart()) {
             SetNekoState(NEKO_AWAKE);
             break;
+        }
+        if (WanderEnabled && !IsHidden && NextWanderUsec > 0
+            && MonotonicUsec() >= NextWanderUsec) {
+            int tx = 0, ty = 0;
+            if (PickWanderTarget(&tx, &ty)) {
+                WanderTargetX = tx;
+                WanderTargetY = ty;
+                Wandering = True;
+                SetNekoState(NEKO_AWAKE);
+            } else {
+                ScheduleNextWander();
+            }
         }
         break;
     case NEKO_AWAKE:
@@ -2651,6 +2854,11 @@ char    *message[] = {
 "-close-range <px>      : Distance within which max translucency applies (default 120).",
 "-no-fade-start         : Disable smooth sigmoid ramp (step at close range).",
 "-fade-start-range <px> : Distance where sigmoid fade toward max begins (default 360).",
+"-wander                : Periodically wake from sleep and walk around (default).",
+"-no-wander             : Disable periodic autonomous wandering.",
+"-wander-min <sec>      : Minimum sleep seconds before wandering (default 30).",
+"-wander-max <sec>      : Maximum sleep seconds before wandering (default 90).",
+"-wander-radius <px>    : Max stroll distance in px (0 = anywhere on screen, default 450).",
 "-name <name>           : set window name of neko.",
 "-towindow              : Neko chases selected window.",
 "-toname <name>         : Neko chases specified window.",
@@ -2837,6 +3045,39 @@ GetArguments(argc, argv, theDisplayName)
         exit(1);
       }
     }
+    else if (strcmp(argv[ArgCounter], "-wander") == 0) {
+      WanderEnabled = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-no-wander") == 0) {
+      WanderEnabled = False;
+    }
+    else if (strcmp(argv[ArgCounter], "-wander-min") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        WanderMinSec = ClampInt(atoi(argv[ArgCounter]), 1, 86400);
+      } else {
+        fprintf(stderr, "%s: -wander-min option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-wander-max") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        WanderMaxSec = ClampInt(atoi(argv[ArgCounter]), 1, 86400);
+      } else {
+        fprintf(stderr, "%s: -wander-max option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-wander-radius") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        WanderRadius = ClampInt(atoi(argv[ArgCounter]), 0, 10000);
+      } else {
+        fprintf(stderr, "%s: -wander-radius option error.\n", ProgramName);
+        exit(1);
+      }
+    }
     else if (strcmp(argv[ArgCounter], "-name") == 0) {
       ArgCounter++;
       if (ArgCounter < argc) {
@@ -2957,6 +3198,7 @@ main(argc, argv)
   char  theDisplayName[MAXDISPLAYNAME];
 
   ProgramName = argv[0];
+  srand((unsigned int)(time(NULL) ^ getpid()));
 
   argc--;
   argv++;
