@@ -177,3 +177,51 @@ def test_snooze_formatting_and_config_sanitization() -> None:
     cfg2 = oneko_gui.sanitize_config({"snooze_until": 1234567890.5})
     assert cfg2["snooze_until"] == 1234567890.5
 
+
+def test_translucency_sigmoid_and_cli_args() -> None:
+    cfg = oneko_gui.sanitize_config({})
+    assert cfg["translucency_enabled"] is True
+    assert cfg["base_translucency"] == 25
+    assert cfg["close_translucency_enabled"] is True
+    assert cfg["max_translucency"] == 80
+    assert cfg["close_range"] == 120
+    assert cfg["fade_start_enabled"] is True
+    assert cfg["fade_start_range"] == 360
+
+    # Endpoints and midpoint of normalized sigmoid
+    assert abs(oneko_gui.compute_translucency_percent(0, cfg) - 80.0) < 1e-6
+    assert abs(oneko_gui.compute_translucency_percent(120, cfg) - 80.0) < 1e-6
+    assert abs(oneko_gui.compute_translucency_percent(240, cfg) - 52.5) < 1e-6
+    assert abs(oneko_gui.compute_translucency_percent(360, cfg) - 25.0) < 1e-6
+    assert abs(oneko_gui.compute_translucency_percent(900, cfg) - 25.0) < 1e-6
+
+    # Monotonically decreasing translucency across the sigmoid range
+    samples = [oneko_gui.compute_translucency_percent(d, cfg) for d in range(120, 361, 20)]
+    assert all(samples[i] >= samples[i + 1] for i in range(len(samples) - 1))
+
+    # Step mode when fade_start_enabled is False
+    step_cfg = oneko_gui.sanitize_config({"fade_start_enabled": False})
+    assert oneko_gui.compute_translucency_percent(119, step_cfg) == 80.0
+    assert oneko_gui.compute_translucency_percent(121, step_cfg) == 25.0
+
+    # Baseline-only when close_translucency_enabled is False
+    base_cfg = oneko_gui.sanitize_config({"close_translucency_enabled": False})
+    assert oneko_gui.compute_translucency_percent(0, base_cfg) == 25.0
+
+    # Opaque when disabled
+    off_cfg = oneko_gui.sanitize_config({"translucency_enabled": False})
+    assert oneko_gui.compute_translucency_percent(0, off_cfg) == 0.0
+
+    # CLI flags
+    sock = Path("/run/user/1000/oneko.sock")
+    args_default = oneko_gui.build_oneko_args(cfg, sock)
+    assert "-translucency" in args_default
+    assert args_default[args_default.index("-base-translucency") + 1] == "25"
+    assert args_default[args_default.index("-max-translucency") + 1] == "80"
+    assert args_default[args_default.index("-close-range") + 1] == "120"
+    assert args_default[args_default.index("-fade-start-range") + 1] == "360"
+
+    args_off = oneko_gui.build_oneko_args(off_cfg, sock)
+    assert "-no-translucency" in args_off
+
+

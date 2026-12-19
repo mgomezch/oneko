@@ -85,6 +85,15 @@ Bool    PersistentSleep = False;        /*   only wake from sleep on cursor touc
 #define MOVE_INTENT_CHASING 1
 #define MOVE_INTENT_FLEEING 2
 int     MoveIntent = MOVE_INTENT_IDLE;
+Bool    TranslucencyEnabled = True;        /* default-on translucency */
+int     BaseTranslucency = 25;             /* 0..100 (% translucent) */
+Bool    CloseTranslucencyEnabled = True;   /* optional close-range max translucency */
+int     MaxTranslucency = 80;              /* 0..100 (% translucent when close) */
+int     CloseRange = 120;                  /* px: full max translucency within this range */
+Bool    FadeStartEnabled = True;           /* optional smooth sigmoid ramp range */
+int     FadeStartRange = 360;              /* px: sigmoid ramp begins here */
+unsigned char CurrentAlpha = 255;
+unsigned char LastAppliedX11Alpha = 255;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
@@ -144,6 +153,7 @@ int         NumFullscreenOutputs = 0;
 Atom        AtomNetClientList = None;
 Atom        AtomNetWmState = None;
 Atom        AtomNetWmStateFullscreen = None;
+Atom        AtomNetWmWindowOpacity = None;
 Bool        CheckingEwmh = False;
 
 int         ControlListenFd = -1;
@@ -895,6 +905,7 @@ InitScreen(DisplayName)
   AtomNetClientList = XInternAtom(theDisplay, "_NET_CLIENT_LIST", False);
   AtomNetWmState = XInternAtom(theDisplay, "_NET_WM_STATE", False);
   AtomNetWmStateFullscreen = XInternAtom(theDisplay, "_NET_WM_STATE_FULLSCREEN", False);
+  AtomNetWmWindowOpacity = XInternAtom(theDisplay, "_NET_WM_WINDOW_OPACITY", False);
 
   if (XRRQueryExtension(theDisplay, &RandrEventBase, &RandrErrorBase)) {
     HasRandr = True;
@@ -1056,6 +1067,56 @@ RectsIntersect(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
 {
     return (ax < bx + bw) && (ax + aw > bx) && (ay < by + bh) && (ay + ah > by);
 }
+
+static int
+ClampInt(int v, int lo, int hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static unsigned char
+ComputeCurrentAlpha(void)
+{
+    if (!TranslucencyEnabled) {
+        return 255;
+    }
+
+    double tBase = (double)ClampInt(BaseTranslucency, 0, 100) / 100.0;
+    double tMax = (double)ClampInt(MaxTranslucency, 0, 100) / 100.0;
+    double translucency = tBase;
+
+    if (CloseTranslucencyEnabled && (ExternalPointerValid || HaveRawMouse)) {
+        int px = ExternalPointerValid ? ExternalPointerX : RawMouseX;
+        int py = ExternalPointerValid ? ExternalPointerY : RawMouseY;
+        double cx = (double)NekoX + (double)(BITMAP_WIDTH * ScaleFactor) * 0.5;
+        double cy = (double)NekoY + (double)(BITMAP_HEIGHT * ScaleFactor) * 0.5;
+        double dist = hypot((double)px - cx, (double)py - cy);
+
+        if (dist <= (double)CloseRange) {
+            translucency = tMax;
+        } else if (!FadeStartEnabled || FadeStartRange <= CloseRange) {
+            translucency = tBase;
+        } else if (dist >= (double)FadeStartRange) {
+            translucency = tBase;
+        } else {
+            /* Normalized logistic sigmoid: smooth S-curve hitting exact 0 at u=0 and 1 at u=1. */
+            const double k = 10.0;
+            double u = (dist - (double)CloseRange) / (double)(FadeStartRange - CloseRange);
+            double s0 = 1.0 / (1.0 + exp(0.5 * k));
+            double s1 = 1.0 / (1.0 + exp(-0.5 * k));
+            double su = 1.0 / (1.0 + exp(-k * (u - 0.5)));
+            double norm = (su - s0) / (s1 - s0);
+            translucency = tMax + (tBase - tMax) * norm;
+        }
+    }
+
+    int alpha = (int)lround((1.0 - translucency) * 255.0);
+    return (unsigned char)ClampInt(alpha, 0, 255);
+}
+
+static void RefreshAlphaNow(void);
 
 static const char *
 MaxDistanceModeName(int mode)
@@ -1453,6 +1514,22 @@ HandleControlCommand(int fd, char *line)
         } else {
             SendReply(fd, "ERR invalid CHASE_CONFIG\n");
         }
+    } else if (strncmp(line, "TRANSLUCENCY_CONFIG ", 20) == 0) {
+        int en = 1, baseT = 25, closeEn = 1, maxT = 80, closeR = 120, fadeEn = 1, fadeR = 360;
+        if (sscanf(line + 20, "%d %d %d %d %d %d %d",
+                   &en, &baseT, &closeEn, &maxT, &closeR, &fadeEn, &fadeR) == 7) {
+            TranslucencyEnabled = en ? True : False;
+            BaseTranslucency = ClampInt(baseT, 0, 100);
+            CloseTranslucencyEnabled = closeEn ? True : False;
+            MaxTranslucency = ClampInt(maxT, 0, 100);
+            CloseRange = ClampInt(closeR, 0, 5000);
+            FadeStartEnabled = fadeEn ? True : False;
+            FadeStartRange = ClampInt(fadeR, 0, 5000);
+            RefreshAlphaNow();
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR invalid TRANSLUCENCY_CONFIG\n");
+        }
     } else if (strncmp(line, "POINTER ", 8) == 0) {
         int px = 0, py = 0;
         if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
@@ -1466,6 +1543,9 @@ HandleControlCommand(int fd, char *line)
             ExternalPointerX = px;
             ExternalPointerY = py;
             ExternalPointerValid = True;
+            if (!IsHidden && TranslucencyEnabled && CloseTranslucencyEnabled) {
+                RefreshAlphaNow();
+            }
         }
         /* Silent fire-and-forget for high-frequency pointer updates. */
     } else if (strcmp(line, "ACTIVE_WINDOW") == 0) {
@@ -1492,7 +1572,7 @@ HandleControlCommand(int fd, char *line)
         }
         char reply[1024];
         snprintf(reply, sizeof(reply),
-                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u monitors=%d fs_outputs=%s\n",
                  UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
@@ -1507,6 +1587,7 @@ HandleControlCommand(int fd, char *line)
                  MaxDistance,
                  MaxDistanceModeName(MaxDistanceMode),
                  PersistentSleep ? 1 : 0,
+                 (unsigned int)ComputeCurrentAlpha(),
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -1671,12 +1752,15 @@ DrawNeko(x, y, DrawAnime)
         return;
     }
 
+    unsigned char alpha = ComputeCurrentAlpha();
+    CurrentAlpha = alpha;
+
 #ifdef USE_WAYLAND
     if (UseWayland) {
         const char *pixBits = NULL;
         const char *mskBits = NULL;
         LookupSpriteBits(DrawAnime.TickGCPtr, &pixBits, &mskBits);
-        WaylandDrawFrame(x, y, pixBits, mskBits);
+        WaylandDrawFrame(x, y, pixBits, mskBits, alpha);
         DontMapped = 0;
         NekoLastX = x;
         NekoLastY = y;
@@ -1684,6 +1768,13 @@ DrawNeko(x, y, DrawAnime)
         return;
     }
 #endif
+
+    if (AtomNetWmWindowOpacity != None && (alpha != LastAppliedX11Alpha || DontMapped)) {
+        unsigned long opacity = (unsigned long)(((double)alpha / 255.0) * 4294967295.0);
+        XChangeProperty(theDisplay, theWindow, AtomNetWmWindowOpacity, XA_CARDINAL,
+                        32, PropModeReplace, (unsigned char *)&opacity, 1);
+        LastAppliedX11Alpha = alpha;
+    }
 
     if ((x != NekoLastX) || (y != NekoLastY)
                 || (DrawGC != NekoLastGC) || DontMapped) {
@@ -1718,6 +1809,19 @@ DrawNeko(x, y, DrawAnime)
     NekoLastGC = DrawGC;
 }
 
+
+static void
+RefreshAlphaNow(void)
+{
+    if (IsHidden || DontMapped) {
+        CurrentAlpha = ComputeCurrentAlpha();
+        return;
+    }
+    unsigned char newAlpha = ComputeCurrentAlpha();
+    if (newAlpha != CurrentAlpha) {
+        DrawNeko(NekoX, NekoY, CurrentNekoAnimation());
+    }
+}
 
 static void
 UpdateHiddenState(void)
@@ -2539,6 +2643,14 @@ char    *message[] = {
 "-max-distance <px>     : Maximum distance threshold for chasing mode (0 = off).",
 "-max-distance-mode <m> : Max distance behavior: off, comfort, attention, leash.",
 "-persistent-sleep      : While sleeping, only wake when cursor passes over cat.",
+"-translucency          : Enable translucent rendering (default).",
+"-no-translucency       : Disable translucency (100% opaque).",
+"-base-translucency <%> : Baseline translucency 0-100 (default 25).",
+"-no-close-translucency : Disable close-range translucency boost.",
+"-max-translucency <%>  : Maximum close-range translucency 0-100 (default 80).",
+"-close-range <px>      : Distance within which max translucency applies (default 120).",
+"-no-fade-start         : Disable smooth sigmoid ramp (step at close range).",
+"-fade-start-range <px> : Distance where sigmoid fade toward max begins (default 360).",
 "-name <name>           : set window name of neko.",
 "-towindow              : Neko chases selected window.",
 "-toname <name>         : Neko chases specified window.",
@@ -2676,6 +2788,54 @@ GetArguments(argc, argv, theDisplayName)
     }
     else if (strcmp(argv[ArgCounter], "-persistent-sleep") == 0) {
       PersistentSleep = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-translucency") == 0) {
+      TranslucencyEnabled = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-no-translucency") == 0) {
+      TranslucencyEnabled = False;
+    }
+    else if (strcmp(argv[ArgCounter], "-base-translucency") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        BaseTranslucency = ClampInt(atoi(argv[ArgCounter]), 0, 100);
+      } else {
+        fprintf(stderr, "%s: -base-translucency option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-no-close-translucency") == 0) {
+      CloseTranslucencyEnabled = False;
+    }
+    else if (strcmp(argv[ArgCounter], "-max-translucency") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        MaxTranslucency = ClampInt(atoi(argv[ArgCounter]), 0, 100);
+      } else {
+        fprintf(stderr, "%s: -max-translucency option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-close-range") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CloseRange = ClampInt(atoi(argv[ArgCounter]), 0, 5000);
+      } else {
+        fprintf(stderr, "%s: -close-range option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-no-fade-start") == 0) {
+      FadeStartEnabled = False;
+    }
+    else if (strcmp(argv[ArgCounter], "-fade-start-range") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        FadeStartRange = ClampInt(atoi(argv[ArgCounter]), 0, 5000);
+      } else {
+        fprintf(stderr, "%s: -fade-start-range option error.\n", ProgramName);
+        exit(1);
+      }
     }
     else if (strcmp(argv[ArgCounter], "-name") == 0) {
       ArgCounter++;

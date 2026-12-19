@@ -135,6 +135,7 @@ def render_sprite_image(
     transparent_shape: bool = True,
     reverse_video: bool = False,
     dimmed: bool = False,
+    opacity: float = 1.0,
     assets_root: Optional[Path] = None,
 ) -> QImage:
     root = assets_root or find_assets_root()
@@ -157,9 +158,11 @@ def render_sprite_image(
         bg = QColor("#ffffff")
     if reverse_video:
         fg, bg = bg, fg
+    alpha_val = max(0, min(255, int(round(max(0.0, min(1.0, opacity)) * 255))))
     if dimmed:
-        fg.setAlpha(135)
-        bg.setAlpha(135)
+        alpha_val = min(alpha_val, 135)
+    fg.setAlpha(alpha_val)
+    bg.setAlpha(alpha_val)
 
     scale = max(1, min(16, int(scale)))
     img = QImage(width * scale, height * scale, QImage.Format.Format_ARGB32)
@@ -197,6 +200,7 @@ def render_sprite_pixmap(
     transparent_shape: bool = True,
     reverse_video: bool = False,
     dimmed: bool = False,
+    opacity: float = 1.0,
     assets_root: Optional[Path] = None,
 ) -> QPixmap:
     return QPixmap.fromImage(
@@ -209,6 +213,7 @@ def render_sprite_pixmap(
             transparent_shape=transparent_shape,
             reverse_video=reverse_video,
             dimmed=dimmed,
+            opacity=opacity,
             assets_root=assets_root,
         )
     )

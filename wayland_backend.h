@@ -38,8 +38,8 @@ int WaylandGetMonitors(WaylandMonitorInfo *out, int maxOut,
 /* Returns 1 if outputs changed since last WaylandGetMonitors() call. */
 int WaylandMonitorsDirty(void);
 
-/* Show/move/render a 32x32 1-bit XBM sprite + mask at global logical (x, y). */
-void WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits);
+/* Show/move/render a 32x32 1-bit XBM sprite + mask at global logical (x, y) with opacity alpha (0..255). */
+void WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits, uint8_t alpha);
 
 /* Hide (unmap) the Wayland layer surface. */
 void WaylandHide(void);

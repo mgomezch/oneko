@@ -65,10 +65,12 @@ static int g_last_local_x = -999999;
 static int g_last_local_y = -999999;
 static const char *g_last_pixel_bits = NULL;
 static const char *g_last_mask_bits = NULL;
+static uint8_t g_last_alpha = 255;
 static int g_pending_x = 0;
 static int g_pending_y = 0;
 static const char *g_pending_pixel_bits = NULL;
 static const char *g_pending_mask_bits = NULL;
+static uint8_t g_pending_alpha = 255;
 static int g_has_pending_frame = 0;
 
 static ShmSlot g_slots[SHM_SLOTS];
@@ -231,12 +233,33 @@ EnsureShmSlot(ShmSlot *slot, int width, int height)
     return 1;
 }
 
+static uint32_t
+PremultiplyARGB(uint32_t opaqueRgb, uint8_t alpha)
+{
+    if (alpha == 0) {
+        return 0x00000000u;
+    }
+    if (alpha == 255) {
+        return 0xFF000000u | (opaqueRgb & 0x00FFFFFFu);
+    }
+    uint32_t r = (opaqueRgb >> 16) & 0xFFu;
+    uint32_t g = (opaqueRgb >> 8) & 0xFFu;
+    uint32_t b = opaqueRgb & 0xFFu;
+    uint32_t pr = (r * alpha + 127u) / 255u;
+    uint32_t pg = (g * alpha + 127u) / 255u;
+    uint32_t pb = (b * alpha + 127u) / 255u;
+    return ((uint32_t)alpha << 24) | (pr << 16) | (pg << 8) | pb;
+}
+
 static void
 RenderSpriteToBuffer(uint32_t *dst, int pxScale,
-                     const char *pixelBits, const char *maskBits)
+                     const char *pixelBits, const char *maskBits,
+                     uint8_t alpha)
 {
     int dstW = SPRITE_BASE_W * pxScale;
     int srcRowBytes = SPRITE_BASE_W / 8;
+    uint32_t fgPremul = PremultiplyARGB(g_fg_argb, alpha);
+    uint32_t bgPremul = PremultiplyARGB(g_bg_argb, alpha);
 
     for (int sy = 0; sy < SPRITE_BASE_H; sy++) {
         for (int sx = 0; sx < SPRITE_BASE_W; sx++) {
@@ -247,9 +270,9 @@ RenderSpriteToBuffer(uint32_t *dst, int pxScale,
             if (!g_no_shape && maskBits != NULL && !(((unsigned char)maskBits[byteOff]) & bitMask)) {
                 color = 0x00000000u;
             } else if ((((unsigned char)pixelBits[byteOff]) & bitMask) != 0) {
-                color = g_fg_argb;
+                color = fgPremul;
             } else {
-                color = g_bg_argb;
+                color = bgPremul;
             }
 
             int y0 = sy * pxScale;
@@ -497,7 +520,7 @@ static const struct wl_registry_listener g_registry_listener = {
 
 /* --- Layer surface lifecycle --- */
 
-static void CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits);
+static void CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits, uint8_t alpha);
 
 static void
 LayerSurfaceConfigure(void *data, struct zwlr_layer_surface_v1 *ls,
@@ -508,7 +531,8 @@ LayerSurfaceConfigure(void *data, struct zwlr_layer_surface_v1 *ls,
     g_configured = 1;
     if (g_has_pending_frame && g_pending_pixel_bits != NULL) {
         CommitCurrentFrame(g_pending_x, g_pending_y,
-                           g_pending_pixel_bits, g_pending_mask_bits);
+                           g_pending_pixel_bits, g_pending_mask_bits,
+                           g_pending_alpha);
     }
 }
 
@@ -600,7 +624,7 @@ EnsureLayerSurfaceOnOutput(WlOutputEntry *target, int localX, int localY)
 }
 
 static void
-CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits)
+CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits, uint8_t alpha)
 {
     if (g_layer_surface == NULL || g_surface == NULL || g_current_output == NULL || !g_configured) {
         return;
@@ -621,7 +645,8 @@ CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits)
     }
 
     int posChanged = (localX != g_last_local_x) || (localY != g_last_local_y);
-    int frameChanged = (pixelBits != g_last_pixel_bits) || (maskBits != g_last_mask_bits) || !g_mapped;
+    int frameChanged = (pixelBits != g_last_pixel_bits) || (maskBits != g_last_mask_bits)
+        || (alpha != g_last_alpha) || !g_mapped;
 
     if (!posChanged && !frameChanged) {
         return;
@@ -653,13 +678,14 @@ CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits)
             return;
         }
 
-        RenderSpriteToBuffer(slot->pixels, pxScale, pixelBits, maskBits);
+        RenderSpriteToBuffer(slot->pixels, pxScale, pixelBits, maskBits, alpha);
         wl_surface_set_buffer_scale(g_surface, bufScale);
         wl_surface_attach(g_surface, slot->buffer, 0, 0);
         wl_surface_damage_buffer(g_surface, 0, 0, bufW, bufH);
         slot->busy = 1;
         g_last_pixel_bits = pixelBits;
         g_last_mask_bits = maskBits;
+        g_last_alpha = alpha;
         g_mapped = 1;
     }
 
@@ -849,7 +875,7 @@ WaylandMonitorsDirty(void)
 }
 
 void
-WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits)
+WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits, uint8_t alpha)
 {
     int logicalW = SPRITE_BASE_W * g_scale_factor;
     int logicalH = SPRITE_BASE_H * g_scale_factor;
@@ -862,6 +888,7 @@ WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits)
     g_pending_y = y;
     g_pending_pixel_bits = pixelBits;
     g_pending_mask_bits = maskBits;
+    g_pending_alpha = alpha;
     g_has_pending_frame = 1;
 
     int localX = x - target->x;
@@ -873,7 +900,7 @@ WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits)
         return;
     }
     if (g_configured) {
-        CommitCurrentFrame(x, y, pixelBits, maskBits);
+        CommitCurrentFrame(x, y, pixelBits, maskBits, alpha);
     }
 }
 

@@ -7,6 +7,7 @@ import argparse
 import copy
 from datetime import datetime
 import json
+import math
 import os
 import signal
 import socket
@@ -35,6 +36,8 @@ from PyQt6.QtGui import (
     QColor,
     QIcon,
     QPainter,
+    QPainterPath,
+    QPen,
     QPixmap,
 )
 from PyQt6.QtWidgets import (
@@ -108,8 +111,39 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "fullscreen_scope": "same_monitor",  # "same_monitor" | "any_monitor"
     "clickthrough": True,
     "nocursor": True,
+    "translucency_enabled": True,
+    "base_translucency": 25,
+    "close_translucency_enabled": True,
+    "max_translucency": 80,
+    "close_range": 120,
+    "fade_start_enabled": True,
+    "fade_start_range": 360,
     "snooze_until": 0.0,
 }
+
+def compute_translucency_percent(distance: float, cfg: Dict[str, Any]) -> float:
+    """Compute effective translucency (0..100%) matching oneko.c's sigmoid curve."""
+    if not cfg.get("translucency_enabled", True):
+        return 0.0
+    t_base = float(cfg.get("base_translucency", 25))
+    t_max = float(cfg.get("max_translucency", 80))
+    if not cfg.get("close_translucency_enabled", True):
+        return t_base
+    r_close = float(cfg.get("close_range", 120))
+    r_start = float(cfg.get("fade_start_range", 360))
+    if distance <= r_close:
+        return t_max
+    if not cfg.get("fade_start_enabled", True) or r_start <= r_close:
+        return t_base
+    if distance >= r_start:
+        return t_base
+    k = 10.0
+    u = (distance - r_close) / (r_start - r_close)
+    s0 = 1.0 / (1.0 + math.exp(0.5 * k))
+    s1 = 1.0 / (1.0 + math.exp(-0.5 * k))
+    su = 1.0 / (1.0 + math.exp(-k * (u - 0.5)))
+    norm = (su - s0) / (s1 - s0)
+    return t_max + (t_base - t_max) * norm
 
 SNOOZE_PRESETS = [
     ("5 minutes", 5),
@@ -229,6 +263,13 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         out["fullscreen_scope"] = "same_monitor"
     out["clickthrough"] = bool(out["clickthrough"])
     out["nocursor"] = bool(out["nocursor"])
+    out["translucency_enabled"] = bool(out["translucency_enabled"])
+    out["base_translucency"] = max(0, min(100, int(out["base_translucency"])))
+    out["close_translucency_enabled"] = bool(out["close_translucency_enabled"])
+    out["max_translucency"] = max(0, min(100, int(out["max_translucency"])))
+    out["close_range"] = max(0, min(5000, int(out["close_range"])))
+    out["fade_start_enabled"] = bool(out["fade_start_enabled"])
+    out["fade_start_range"] = max(0, min(5000, int(out["fade_start_range"])))
     try:
         out["snooze_until"] = max(0.0, float(out.get("snooze_until", 0.0) or 0.0))
     except (TypeError, ValueError):
@@ -287,6 +328,25 @@ def build_oneko_args(
         args.append("-persistent-sleep")
     if cfg["nocursor"]:
         args.append("-nocursor")
+    if cfg["translucency_enabled"]:
+        args.extend(["-translucency", "-base-translucency", str(cfg["base_translucency"])])
+        if cfg["close_translucency_enabled"]:
+            args.extend(
+                [
+                    "-max-translucency",
+                    str(cfg["max_translucency"]),
+                    "-close-range",
+                    str(cfg["close_range"]),
+                ]
+            )
+            if cfg["fade_start_enabled"]:
+                args.extend(["-fade-start-range", str(cfg["fade_start_range"])])
+            else:
+                args.append("-no-fade-start")
+        else:
+            args.append("-no-close-translucency")
+    else:
+        args.append("-no-translucency")
     if cfg["hide_on_fullscreen"]:
         args.append("-hide-on-fullscreen")
     if cfg["fullscreen_scope"] == "any_monitor":
@@ -596,8 +656,21 @@ class OnekoController(QObject):
             f"{self.config['max_distance_mode']} "
             f"{1 if self.config['persistent_sleep'] else 0}"
         )
+        self._send_translucency_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def _send_translucency_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"TRANSLUCENCY_CONFIG "
+            f"{1 if cfg['translucency_enabled'] else 0} "
+            f"{int(cfg['base_translucency'])} "
+            f"{1 if cfg['close_translucency_enabled'] else 0} "
+            f"{int(cfg['max_translucency'])} "
+            f"{int(cfg['close_range'])} "
+            f"{1 if cfg['fade_start_enabled'] else 0} "
+            f"{int(cfg['fade_start_range'])}"
+        )
 
     def set_cursor_pos(self, x: int, y: int) -> None:
         self._last_cursor = (int(x), int(y))
@@ -682,8 +755,21 @@ class OnekoController(QObject):
             f"{self.config['max_distance_mode']} "
             f"{1 if self.config['persistent_sleep'] else 0}"
         )
+        self._send_translucency_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def _send_translucency_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"TRANSLUCENCY_CONFIG "
+            f"{1 if cfg['translucency_enabled'] else 0} "
+            f"{int(cfg['base_translucency'])} "
+            f"{1 if cfg['close_translucency_enabled'] else 0} "
+            f"{int(cfg['max_translucency'])} "
+            f"{int(cfg['close_range'])} "
+            f"{1 if cfg['fade_start_enabled'] else 0} "
+            f"{int(cfg['fade_start_range'])}"
+        )
 
     def toggle_manual_hidden(self) -> None:
         self.set_manual_hidden(not self.manual_hidden)
@@ -701,6 +787,13 @@ class OnekoController(QObject):
             "max_distance",
             "max_distance_mode",
             "persistent_sleep",
+            "translucency_enabled",
+            "base_translucency",
+            "close_translucency_enabled",
+            "max_translucency",
+            "close_range",
+            "fade_start_enabled",
+            "fade_start_range",
             "snooze_until",
         }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
@@ -718,6 +811,7 @@ class OnekoController(QObject):
                 f"{clean['max_distance_mode']} "
                 f"{1 if clean['persistent_sleep'] else 0}"
             )
+            self._send_translucency_config(clean)
             self.state_changed.emit()
         else:
             self.restart_child()
@@ -800,6 +894,11 @@ class SpritePreviewWidget(QFrame):
         max_fit_scale = max(1, min(rect.width() // 32, rect.height() // 32))
         draw_scale = min(requested_scale, max_fit_scale)
 
+        base_opacity = (
+            1.0 - float(self._cfg.get("base_translucency", 0)) / 100.0
+            if self._cfg.get("translucency_enabled", True)
+            else 1.0
+        )
         pix = render_sprite_pixmap(
             character_id=str(self._cfg.get("character", "neko")),
             frame=frame_name,
@@ -808,6 +907,7 @@ class SpritePreviewWidget(QFrame):
             scale=draw_scale,
             transparent_shape=bool(self._cfg.get("transparent_shape", True)),
             reverse_video=bool(self._cfg.get("reverse_video", False)),
+            opacity=base_opacity,
         )
         px = rect.left() + (rect.width() - pix.width()) // 2
         py = rect.top() + (rect.height() - pix.height()) // 2
@@ -880,6 +980,90 @@ class ColorPickerRow(QWidget):
             self.color_changed.emit(self._color)
 
 
+class TranslucencyCurveWidget(QFrame):
+    """Live plot showing distance-vs-translucency response (including sigmoid ramp)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setFrameShadow(QFrame.Shadow.Sunken)
+        self.setMinimumHeight(86)
+        self._cfg: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+
+    def set_config(self, cfg: Dict[str, Any]) -> None:
+        self._cfg = copy.deepcopy(cfg)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = self.contentsRect().adjusted(36, 10, -12, -20)
+        if rect.width() < 20 or rect.height() < 20:
+            return
+
+        r_close = int(self._cfg.get("close_range", 120))
+        r_start = int(self._cfg.get("fade_start_range", 360))
+        max_dist = max(400, int(max(r_close, r_start) * 1.35))
+
+        def x_for(d: float) -> float:
+            return rect.left() + (d / max_dist) * rect.width()
+
+        def y_for(pct: float) -> float:
+            return rect.bottom() - (pct / 100.0) * rect.height()
+
+        # Subtle gridlines (0%, 50%, 100%)
+        grid_pen = QPen(self.palette().mid().color(), 1, Qt.PenStyle.DotLine)
+        painter.setPen(grid_pen)
+        for pct in (0, 50, 100):
+            y = int(round(y_for(pct)))
+            painter.drawLine(rect.left(), y, rect.right(), y)
+
+        text_color = self.palette().placeholderText().color()
+        painter.setPen(text_color)
+        painter.drawText(2, int(y_for(100)) + 4, "100%")
+        painter.drawText(8, int(y_for(50)) + 4, "50%")
+        painter.drawText(14, int(y_for(0)) + 4, "0%")
+        painter.drawText(rect.left(), rect.bottom() + 14, "0 px")
+        painter.drawText(rect.right() - 42, rect.bottom() + 14, f"{max_dist} px")
+
+        # Range markers
+        if self._cfg.get("translucency_enabled") and self._cfg.get("close_translucency_enabled"):
+            marker_pen = QPen(self.palette().mid().color(), 1, Qt.PenStyle.DashLine)
+            painter.setPen(marker_pen)
+            xc = int(round(x_for(r_close)))
+            painter.drawLine(xc, rect.top(), xc, rect.bottom())
+            if self._cfg.get("fade_start_enabled") and r_start > r_close:
+                xs = int(round(x_for(r_start)))
+                painter.drawLine(xs, rect.top(), xs, rect.bottom())
+
+        # Curve path
+        accent = self.palette().highlight().color()
+        path = QPainterPath()
+        fill_path = QPainterPath()
+        steps = max(40, rect.width() // 2)
+        for i in range(steps + 1):
+            d = (i / steps) * max_dist
+            pct = compute_translucency_percent(d, self._cfg)
+            px = x_for(d)
+            py = y_for(pct)
+            if i == 0:
+                path.moveTo(px, py)
+                fill_path.moveTo(px, rect.bottom())
+                fill_path.lineTo(px, py)
+            else:
+                path.lineTo(px, py)
+                fill_path.lineTo(px, py)
+        fill_path.lineTo(rect.right(), rect.bottom())
+        fill_path.closeSubpath()
+
+        fill_color = QColor(accent)
+        fill_color.setAlpha(45)
+        painter.fillPath(fill_path, QBrush(fill_color))
+        painter.setPen(QPen(accent, 2.0))
+        painter.drawPath(path)
+
+
 class SettingsDialog(QDialog):
     """Qt6 configuration window for Oneko."""
 
@@ -925,6 +1109,7 @@ class SettingsDialog(QDialog):
         # Tabs
         tabs = QTabWidget()
         tabs.addTab(self._build_appearance_tab(), "Appearance")
+        tabs.addTab(self._build_translucency_tab(), "Translucency")
         tabs.addTab(self._build_behavior_tab(), "Behavior")
         tabs.addTab(self._build_fullscreen_tab(), "Window && fullscreen")
         root.addWidget(tabs)
@@ -1023,6 +1208,85 @@ class SettingsDialog(QDialog):
         form.addRow("", self._reverse_check)
 
         layout.addLayout(form)
+        layout.addStretch(1)
+        return page
+
+    def _build_translucency_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+
+        self._translucent_check = QCheckBox("Enable translucency (partially see-through)")
+        self._translucent_check.toggled.connect(self._on_translucency_ui_changed)
+        layout.addWidget(self._translucent_check)
+
+        base_group = QGroupBox("Baseline")
+        base_form = QFormLayout(base_group)
+        base_row = QWidget()
+        base_layout = QHBoxLayout(base_row)
+        base_layout.setContentsMargins(0, 0, 0, 0)
+        self._base_trans_slider = QSlider(Qt.Orientation.Horizontal)
+        self._base_trans_slider.setRange(0, 100)
+        self._base_trans_spin = QSpinBox()
+        self._base_trans_spin.setRange(0, 100)
+        self._base_trans_spin.setSuffix("%")
+        self._base_trans_slider.valueChanged.connect(self._base_trans_spin.setValue)
+        self._base_trans_spin.valueChanged.connect(self._on_base_trans_changed)
+        base_layout.addWidget(self._base_trans_slider, 1)
+        base_layout.addWidget(self._base_trans_spin)
+        base_form.addRow("Baseline translucency:", base_row)
+        layout.addWidget(base_group)
+
+        prox_group = QGroupBox("Pointer proximity fading")
+        prox_form = QFormLayout(prox_group)
+        prox_form.setSpacing(8)
+
+        self._close_trans_check = QCheckBox("Increase translucency when pointer is close")
+        self._close_trans_check.toggled.connect(self._on_translucency_ui_changed)
+        prox_form.addRow("", self._close_trans_check)
+
+        max_row = QWidget()
+        max_layout = QHBoxLayout(max_row)
+        max_layout.setContentsMargins(0, 0, 0, 0)
+        self._max_trans_slider = QSlider(Qt.Orientation.Horizontal)
+        self._max_trans_slider.setRange(0, 100)
+        self._max_trans_spin = QSpinBox()
+        self._max_trans_spin.setRange(0, 100)
+        self._max_trans_spin.setSuffix("%")
+        self._max_trans_slider.valueChanged.connect(self._max_trans_spin.setValue)
+        self._max_trans_spin.valueChanged.connect(self._on_max_trans_changed)
+        max_layout.addWidget(self._max_trans_slider, 1)
+        max_layout.addWidget(self._max_trans_spin)
+        prox_form.addRow("Maximum translucency:", max_row)
+
+        self._close_range_spin = QSpinBox()
+        self._close_range_spin.setRange(0, 2000)
+        self._close_range_spin.setSingleStep(10)
+        self._close_range_spin.setSuffix(" px")
+        self._close_range_spin.setToolTip(
+            "Full maximum translucency applies whenever the cursor is within this distance."
+        )
+        self._close_range_spin.valueChanged.connect(self._on_translucency_ui_changed)
+        prox_form.addRow("Close range:", self._close_range_spin)
+
+        self._fade_start_check = QCheckBox("Smooth sigmoid fade from outer range")
+        self._fade_start_check.toggled.connect(self._on_translucency_ui_changed)
+        prox_form.addRow("", self._fade_start_check)
+
+        self._fade_start_spin = QSpinBox()
+        self._fade_start_spin.setRange(0, 5000)
+        self._fade_start_spin.setSingleStep(20)
+        self._fade_start_spin.setSuffix(" px")
+        self._fade_start_spin.setToolTip(
+            "Distance where translucency begins smoothly shifting (via sigmoid) toward maximum."
+        )
+        self._fade_start_spin.valueChanged.connect(self._on_translucency_ui_changed)
+        prox_form.addRow("Fade start range:", self._fade_start_spin)
+
+        self._curve_widget = TranslucencyCurveWidget()
+        prox_form.addRow("Response curve:", self._curve_widget)
+
+        layout.addWidget(prox_group)
         layout.addStretch(1)
         return page
 
@@ -1213,6 +1477,36 @@ class SettingsDialog(QDialog):
         is_named = self._follow_combo.currentData() == "window_name"
         self._target_name_edit.setEnabled(is_named)
 
+    def _on_base_trans_changed(self, value: int) -> None:
+        if self._base_trans_slider.value() != value:
+            self._base_trans_slider.blockSignals(True)
+            self._base_trans_slider.setValue(value)
+            self._base_trans_slider.blockSignals(False)
+        self._on_translucency_ui_changed()
+
+    def _on_max_trans_changed(self, value: int) -> None:
+        if self._max_trans_slider.value() != value:
+            self._max_trans_slider.blockSignals(True)
+            self._max_trans_slider.setValue(value)
+            self._max_trans_slider.blockSignals(False)
+        self._on_translucency_ui_changed()
+
+    def _on_translucency_ui_changed(self) -> None:
+        en = self._translucent_check.isChecked()
+        close_en = en and self._close_trans_check.isChecked()
+        fade_en = close_en and self._fade_start_check.isChecked()
+
+        self._base_trans_slider.setEnabled(en)
+        self._base_trans_spin.setEnabled(en)
+        self._close_trans_check.setEnabled(en)
+        self._max_trans_slider.setEnabled(close_en)
+        self._max_trans_spin.setEnabled(close_en)
+        self._close_range_spin.setEnabled(close_en)
+        self._fade_start_check.setEnabled(close_en)
+        self._fade_start_spin.setEnabled(fade_en)
+
+        self._sync_preview()
+
     def _on_max_mode_changed(self) -> None:
         mode = str(self._max_mode_combo.currentData())
         enabled = mode != "off"
@@ -1268,6 +1562,17 @@ class SettingsDialog(QDialog):
 
         self._clickthrough_check.setChecked(bool(cfg["clickthrough"]))
         self._nocursor_check.setChecked(bool(cfg["nocursor"]))
+
+        self._translucent_check.setChecked(bool(cfg["translucency_enabled"]))
+        self._base_trans_spin.setValue(int(cfg["base_translucency"]))
+        self._base_trans_slider.setValue(int(cfg["base_translucency"]))
+        self._close_trans_check.setChecked(bool(cfg["close_translucency_enabled"]))
+        self._max_trans_spin.setValue(int(cfg["max_translucency"]))
+        self._max_trans_slider.setValue(int(cfg["max_translucency"]))
+        self._close_range_spin.setValue(int(cfg["close_range"]))
+        self._fade_start_check.setChecked(bool(cfg["fade_start_enabled"]))
+        self._fade_start_spin.setValue(int(cfg["fade_start_range"]))
+        self._on_translucency_ui_changed()
         self._sync_preview()
 
     def collect_config(self) -> Dict[str, Any]:
@@ -1297,6 +1602,13 @@ class SettingsDialog(QDialog):
                 ),
                 "clickthrough": self._clickthrough_check.isChecked(),
                 "nocursor": self._nocursor_check.isChecked(),
+                "translucency_enabled": self._translucent_check.isChecked(),
+                "base_translucency": self._base_trans_spin.value(),
+                "close_translucency_enabled": self._close_trans_check.isChecked(),
+                "max_translucency": self._max_trans_spin.value(),
+                "close_range": self._close_range_spin.value(),
+                "fade_start_enabled": self._fade_start_check.isChecked(),
+                "fade_start_range": self._fade_start_spin.value(),
                 "snooze_until": self._controller.snooze_until(),
             }
         )
@@ -1309,6 +1621,7 @@ class SettingsDialog(QDialog):
         self._preview_dims.setText(f"Sprite size: {px} × {px} px ({cfg['scale']}× nearest-neighbor)")
         self._preview_pose.setText(f"Pose: {self._preview.current_pose_label()}")
         self._preview.set_preview_config(cfg)
+        self._curve_widget.set_config(cfg)
 
     def _refresh_status(self) -> None:
         if os.environ.get("WAYLAND_DISPLAY"):
@@ -1455,6 +1768,13 @@ class OnekoTrayApp(QObject):
         )
         self._menu.addAction(self._persist_sleep_action)
 
+        self._translucent_action = QAction("Translucent", self._menu)
+        self._translucent_action.setCheckable(True)
+        self._translucent_action.triggered.connect(
+            lambda checked: self._quick_set("translucency_enabled", bool(checked))
+        )
+        self._menu.addAction(self._translucent_action)
+
         self._menu.addSeparator()
 
         # Quick character submenu
@@ -1560,6 +1880,10 @@ class OnekoTrayApp(QObject):
         self._persist_sleep_action.blockSignals(True)
         self._persist_sleep_action.setChecked(bool(cfg["persistent_sleep"]))
         self._persist_sleep_action.blockSignals(False)
+
+        self._translucent_action.blockSignals(True)
+        self._translucent_action.setChecked(bool(cfg["translucency_enabled"]))
+        self._translucent_action.blockSignals(False)
 
         act = self._char_actions.get(str(cfg["character"]))
         if act is not None:
