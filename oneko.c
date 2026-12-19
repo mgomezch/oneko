@@ -743,7 +743,7 @@ InitScreen(DisplayName)
   unsigned int          BorderWidth;
   int                           event_base, error_base;
 
-  if (ForceBackend == 1 || (ForceBackend == 0 && getenv("WAYLAND_DISPLAY") != NULL && !ToWindow)) {
+  if (ForceBackend == 1 || (ForceBackend == 0 && getenv("WAYLAND_DISPLAY") != NULL && ToWindow != True)) {
 #ifdef USE_WAYLAND
     GetResources();
     if (WaylandInit(Foreground, Background, ReverseVideo, NoShape, ClickThrough, ScaleFactor)) {
