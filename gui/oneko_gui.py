@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+from datetime import datetime
 import json
 import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -106,7 +108,40 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "fullscreen_scope": "same_monitor",  # "same_monitor" | "any_monitor"
     "clickthrough": True,
     "nocursor": True,
+    "snooze_until": 0.0,
 }
+
+SNOOZE_PRESETS = [
+    ("5 minutes", 5),
+    ("30 minutes", 30),
+    ("4 hours", 4 * 60),
+    ("24 hours", 24 * 60),
+]
+
+
+def format_duration_short(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    mins = (total + 59) // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem_mins = divmod(mins, 60)
+    if rem_mins == 0:
+        return f"{hours}h"
+    return f"{hours}h {rem_mins}m"
+
+
+def format_snooze_until(until_ts: float, now_ts: Optional[float] = None) -> str:
+    now = time.time() if now_ts is None else now_ts
+    remaining = max(0.0, until_ts - now)
+    target_dt = datetime.fromtimestamp(until_ts)
+    now_dt = datetime.fromtimestamp(now)
+    if target_dt.date() == now_dt.date():
+        when = target_dt.strftime("%H:%M")
+    else:
+        when = target_dt.strftime("%b %d %H:%M")
+    return f"Snoozed until {when} ({format_duration_short(remaining)} left)"
 
 
 def config_path() -> Path:
@@ -194,6 +229,10 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         out["fullscreen_scope"] = "same_monitor"
     out["clickthrough"] = bool(out["clickthrough"])
     out["nocursor"] = bool(out["nocursor"])
+    try:
+        out["snooze_until"] = max(0.0, float(out.get("snooze_until", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        out["snooze_until"] = 0.0
     return out
 
 
@@ -284,6 +323,20 @@ class OnekoDBusObject(QObject):
     @pyqtSlot()
     def ToggleVisible(self) -> None:
         self._controller.toggle_manual_hidden()
+
+    @pyqtSlot(int)
+    def SnoozeMinutes(self, minutes: int) -> None:
+        if minutes > 0:
+            self._controller.snooze_seconds(int(minutes) * 60)
+
+    @pyqtSlot(int)
+    def SnoozeSeconds(self, seconds: int) -> None:
+        if seconds > 0:
+            self._controller.snooze_seconds(int(seconds))
+
+    @pyqtSlot()
+    def CancelSnooze(self) -> None:
+        self._controller.cancel_snooze()
 
     @pyqtSlot(result=str)
     def GetStatus(self) -> str:
@@ -402,7 +455,20 @@ class OnekoController(QObject):
         self._restart_timer.setSingleShot(True)
         self._restart_timer.timeout.connect(self.start_child)
 
+        self._snooze_timer = QTimer(self)
+        self._snooze_timer.setSingleShot(True)
+        self._snooze_timer.timeout.connect(self._on_snooze_tick)
+
         self._kwin = KWinFullscreenBridge(self)
+
+        # Restore persisted snooze deadline if still in the future.
+        saved_until = float(self.config.get("snooze_until", 0.0))
+        if saved_until > time.time():
+            self.manual_hidden = True
+            self._schedule_snooze_tick()
+        elif saved_until > 0.0:
+            self.config["snooze_until"] = 0.0
+            save_config(self.config)
 
     def start(self) -> None:
         self._stopping = False
@@ -414,6 +480,7 @@ class OnekoController(QObject):
         self._stopping = True
         self._restart_timer.stop()
         self._sync_timer.stop()
+        self._snooze_timer.stop()
         self._kwin.unload_script()
         self._stop_child()
 
@@ -553,8 +620,62 @@ class OnekoController(QObject):
             self._sync_timer.start(100)
         self.state_changed.emit()
 
+    def is_snoozed(self) -> bool:
+        return float(self.config.get("snooze_until", 0.0)) > time.time()
+
+    def snooze_until(self) -> float:
+        return float(self.config.get("snooze_until", 0.0))
+
+    def _schedule_snooze_tick(self) -> None:
+        until = self.snooze_until()
+        remaining = until - time.time()
+        if remaining <= 0.0:
+            self._snooze_timer.stop()
+            return
+        # Cap tick interval to 15s so suspend/resume and menu countdown stay fresh.
+        delay_ms = min(15_000, max(200, int(remaining * 1000)))
+        self._snooze_timer.start(delay_ms)
+
+    def _on_snooze_tick(self) -> None:
+        until = self.snooze_until()
+        if until <= 0.0:
+            return
+        if time.time() >= until:
+            self.config["snooze_until"] = 0.0
+            save_config(self.config)
+            self.manual_hidden = False
+            self._send_command("SHOW")
+            self.state_changed.emit()
+        else:
+            self._schedule_snooze_tick()
+            self.state_changed.emit()
+
+    def snooze_seconds(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        until = time.time() + float(seconds)
+        self.config["snooze_until"] = until
+        save_config(self.config)
+        self.manual_hidden = True
+        self._send_command("HIDE")
+        self._schedule_snooze_tick()
+        self.state_changed.emit()
+
+    def cancel_snooze(self) -> None:
+        self._snooze_timer.stop()
+        if self.config.get("snooze_until", 0.0) != 0.0:
+            self.config["snooze_until"] = 0.0
+            save_config(self.config)
+        self.manual_hidden = False
+        self._send_command("SHOW")
+        self.state_changed.emit()
+
     def set_manual_hidden(self, hidden: bool) -> None:
         self.manual_hidden = bool(hidden)
+        self._snooze_timer.stop()
+        if self.config.get("snooze_until", 0.0) != 0.0:
+            self.config["snooze_until"] = 0.0
+            save_config(self.config)
         self._send_command(
             f"CHASE_CONFIG {int(self.config['min_distance'])} "
             f"{int(self.config['max_distance'])} "
@@ -580,6 +701,7 @@ class OnekoController(QObject):
             "max_distance",
             "max_distance_mode",
             "persistent_sleep",
+            "snooze_until",
         }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
 
@@ -603,8 +725,10 @@ class OnekoController(QObject):
     def status_summary(self) -> str:
         if self._proc.state() == QProcess.ProcessState.NotRunning:
             return "Stopped"
+        if self.is_snoozed():
+            return format_snooze_until(self.snooze_until())
         if self.manual_hidden:
-            return "Paused (hidden)"
+            return "Disabled (paused)"
         if self.config["hide_on_fullscreen"] and self.fullscreen_outputs:
             outs = ", ".join(self.fullscreen_outputs)
             if self.config["fullscreen_scope"] == "any_monitor":
@@ -1173,6 +1297,7 @@ class SettingsDialog(QDialog):
                 ),
                 "clickthrough": self._clickthrough_check.isChecked(),
                 "nocursor": self._nocursor_check.isChecked(),
+                "snooze_until": self._controller.snooze_until(),
             }
         )
 
@@ -1211,6 +1336,68 @@ class SettingsDialog(QDialog):
         self.close()
 
 
+class CustomSnoozeDialog(QDialog):
+    """Compact dialog for choosing a custom snooze duration."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Custom snooze duration")
+        self.setMinimumWidth(300)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+
+        self._hours_spin = QSpinBox()
+        self._hours_spin.setRange(0, 168)
+        self._hours_spin.setSuffix(" h")
+        self._hours_spin.setValue(0)
+        self._hours_spin.valueChanged.connect(self._update_hint)
+
+        self._mins_spin = QSpinBox()
+        self._mins_spin.setRange(0, 59)
+        self._mins_spin.setSuffix(" min")
+        self._mins_spin.setValue(15)
+        self._mins_spin.valueChanged.connect(self._update_hint)
+
+        row_layout.addWidget(self._hours_spin)
+        row_layout.addWidget(self._mins_spin)
+        form.addRow("Snooze for:", row)
+        layout.addLayout(form)
+
+        self._hint_label = QLabel()
+        self._hint_label.setStyleSheet("color: palette(placeholderText);")
+        layout.addWidget(self._hint_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self._ok_btn = QPushButton("Snooze")
+        self._ok_btn.setDefault(True)
+        self._ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self._ok_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        self._update_hint()
+
+    def total_minutes(self) -> int:
+        return self._hours_spin.value() * 60 + self._mins_spin.value()
+
+    def _update_hint(self) -> None:
+        mins = self.total_minutes()
+        self._ok_btn.setEnabled(mins > 0)
+        if mins <= 0:
+            self._hint_label.setText("Choose at least 1 minute.")
+        else:
+            self._hint_label.setText(format_snooze_until(time.time() + mins * 60))
+
+
 class OnekoTrayApp(QObject):
     """Owns the system tray icon, context menu, and settings window."""
 
@@ -1219,16 +1406,42 @@ class OnekoTrayApp(QObject):
         self._app = app
         self._controller = controller
         self._dialog: Optional[SettingsDialog] = None
+        self._snooze_dialog: Optional[CustomSnoozeDialog] = None
 
         self._tray = QSystemTrayIcon(self)
         self._menu = QMenu()
 
-        self._show_action = QAction("Show cat", self._menu)
+        self._show_action = QAction("Enable cat", self._menu)
         self._show_action.setCheckable(True)
         self._show_action.triggered.connect(
             lambda checked: self._controller.set_manual_hidden(not checked)
         )
         self._menu.addAction(self._show_action)
+
+        # Snooze submenu
+        self._snooze_menu = self._menu.addMenu("Snooze")
+        self._snooze_status_action = QAction("", self._snooze_menu)
+        self._snooze_status_action.setEnabled(False)
+        self._snooze_menu.addAction(self._snooze_status_action)
+
+        self._cancel_snooze_action = QAction("Cancel snooze (wake now)", self._snooze_menu)
+        self._cancel_snooze_action.triggered.connect(self._controller.cancel_snooze)
+        self._snooze_menu.addAction(self._cancel_snooze_action)
+
+        self._snooze_active_sep = self._snooze_menu.addSeparator()
+
+        for label, minutes in SNOOZE_PRESETS:
+            act = QAction(label, self._snooze_menu)
+            act.triggered.connect(
+                lambda _checked=False, m=minutes: self._controller.snooze_seconds(m * 60)
+            )
+            self._snooze_menu.addAction(act)
+
+        self._snooze_menu.addSeparator()
+
+        custom_snooze_action = QAction("Custom…", self._snooze_menu)
+        custom_snooze_action.triggered.connect(self._open_custom_snooze)
+        self._snooze_menu.addAction(custom_snooze_action)
 
         self._hide_fs_action = QAction("Hide on fullscreen", self._menu)
         self._hide_fs_action.setCheckable(True)
@@ -1288,6 +1501,13 @@ class OnekoTrayApp(QObject):
         self._refresh_tray()
         self._tray.show()
 
+    def _open_custom_snooze(self) -> None:
+        dlg = CustomSnoozeDialog()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            mins = dlg.total_minutes()
+            if mins > 0:
+                self._controller.snooze_seconds(mins * 60)
+
     def _quick_set(self, key: str, value: Any) -> None:
         updated = copy.deepcopy(self._controller.config)
         updated[key] = value
@@ -1299,16 +1519,14 @@ class OnekoTrayApp(QObject):
         self._quick_set("hide_on_fullscreen", bool(checked))
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason in (
-            QSystemTrayIcon.ActivationReason.Trigger,
-            QSystemTrayIcon.ActivationReason.DoubleClick,
-        ):
-            self.open_settings()
-        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self._controller.toggle_manual_hidden()
+        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+            self.open_settings()
 
     def _refresh_tray(self) -> None:
         cfg = self._controller.config
+        snoozed = self._controller.is_snoozed()
         frame = "sleep1" if self._controller.manual_hidden else "mati2"
         pix = render_sprite_pixmap(
             character_id=str(cfg["character"]),
@@ -1328,6 +1546,12 @@ class OnekoTrayApp(QObject):
         self._show_action.blockSignals(True)
         self._show_action.setChecked(not self._controller.manual_hidden)
         self._show_action.blockSignals(False)
+
+        self._snooze_status_action.setVisible(snoozed)
+        self._cancel_snooze_action.setVisible(snoozed)
+        self._snooze_active_sep.setVisible(snoozed)
+        if snoozed:
+            self._snooze_status_action.setText(format_snooze_until(self._controller.snooze_until()))
 
         self._hide_fs_action.blockSignals(True)
         self._hide_fs_action.setChecked(bool(cfg["hide_on_fullscreen"]))

@@ -160,3 +160,20 @@ int main(void) {{
         subprocess.run([cc, "-O2", "-Wall", "-Werror", "-o", str(exe), str(c_file)], check=True)
         out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
         assert "ScaleBitmap verified" in out.stdout
+
+
+def test_snooze_formatting_and_config_sanitization() -> None:
+    assert oneko_gui.format_duration_short(45) == "45s"
+    assert oneko_gui.format_duration_short(300) == "5m"
+    assert oneko_gui.format_duration_short(4 * 3600) == "4h"
+    assert oneko_gui.format_duration_short(3 * 3600 + 25 * 60) == "3h 25m"
+
+    now = 1_800_000_000.0
+    text = oneko_gui.format_snooze_until(now + 1800, now_ts=now)
+    assert "Snoozed until" in text and "30m left" in text
+
+    cfg = oneko_gui.sanitize_config({"snooze_until": -50})
+    assert cfg["snooze_until"] == 0.0
+    cfg2 = oneko_gui.sanitize_config({"snooze_until": 1234567890.5})
+    assert cfg2["snooze_until"] == 1234567890.5
+
