@@ -81,6 +81,10 @@ int     MaxDistance = 0;                /*   max chase distance (0=off) */
 #define MAX_DIST_LEASH     3
 int     MaxDistanceMode = MAX_DIST_OFF; /*   max distance behavior mode */
 Bool    PersistentSleep = False;        /*   only wake from sleep on cursor touch */
+#define MOVE_INTENT_IDLE    0
+#define MOVE_INTENT_CHASING 1
+#define MOVE_INTENT_FLEEING 2
+int     MoveIntent = MOVE_INTENT_IDLE;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
@@ -1444,6 +1448,7 @@ HandleControlCommand(int fd, char *line)
             MaxDistanceMode = ParseMaxDistanceMode(modeBuf);
             PersistentSleep = persist ? True : False;
             PendingSleepTouch = False;
+            MoveIntent = MOVE_INTENT_IDLE;
             SendReply(fd, "OK\n");
         } else {
             SendReply(fd, "ERR invalid CHASE_CONFIG\n");
@@ -1621,6 +1626,11 @@ SetNekoState(SetValue)
     NekoTickCount = 0;
     NekoStateCount = 0;
     PendingSleepTouch = False;
+    if (SetValue == NEKO_STOP || SetValue == NEKO_SLEEP
+        || SetValue == NEKO_U_TOGI || SetValue == NEKO_D_TOGI
+        || SetValue == NEKO_L_TOGI || SetValue == NEKO_R_TOGI) {
+        MoveIntent = MOVE_INTENT_IDLE;
+    }
 
     NekoState = SetValue;
 }
@@ -1880,12 +1890,22 @@ IsNekoMoveStart()
                          && PrevMouseY <= MouseY + IdleSpace) &&
                         (PrevTarget == theTarget));
 
-    if (MinDistance > 0 && LastTargetDistance <= (double)MinDistance) {
-        return False;
-    }
-
     Bool isWallScratch = (NekoState == NEKO_U_TOGI || NekoState == NEKO_D_TOGI
                           || NekoState == NEKO_L_TOGI || NekoState == NEKO_R_TOGI);
+
+    if (MinDistance > 0) {
+        double deadband = 2.0;
+        /* Too close: wake up and run away from the cursor (unless pinned in a corner). */
+        if (LastTargetDistance < (double)MinDistance - deadband) {
+            if (WouldMoveBeBlocked()) {
+                return False;
+            }
+            return isWallScratch ? mouseMoved : True;
+        }
+        if (LastTargetDistance <= (double)MinDistance + deadband) {
+            return False;
+        }
+    }
 
     if (MaxDistance > 0 && MaxDistanceMode != MAX_DIST_OFF) {
         double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
@@ -2066,41 +2086,85 @@ CalcDxDy()
 
     DoubleLength = LargeX * LargeX + LargeY * LargeY;
     PrevTargetDistance = LastTargetDistance;
+    Length = DoubleLength > 0.0 ? sqrt(DoubleLength) : 0.0;
+    LastTargetDistance = Length;
 
-    if (DoubleLength != (double)0) {
-        Length = sqrt(DoubleLength);
-        LastTargetDistance = Length;
+    double deadband = (MinDistance > 0) ? 2.0 : 0.0;
 
-        if (MinDistance > 0 && Length <= (double)MinDistance) {
-            NekoMoveDx = NekoMoveDy = 0;
-        } else if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_ATTENTION
-                   && Length > (double)MaxDistance) {
-            NekoMoveDx = NekoMoveDy = 0;
+    if (MinDistance > 0 && Length < (double)MinDistance - deadband) {
+        /* Cursor is inside personal space: flee away from the cursor until >= MinDistance. */
+        MoveIntent = MOVE_INTENT_FLEEING;
+        double ux, uy;
+        if (Length > 1e-6) {
+            ux = -LargeX / Length;
+            uy = -LargeY / Length;
         } else {
-            double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
-            double step = NekoSpeed;
-
-            if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_LEASH) {
-                double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
-                if (Length > effMax) {
-                    double overshoot = Length - effMax;
-                    if (overshoot > step) {
-                        step = overshoot;
-                    }
-                }
-            }
-
-            if (remaining <= step) {
-                NekoMoveDx = (int)round((remaining * LargeX) / Length);
-                NekoMoveDy = (int)round((remaining * LargeY) / Length);
+            double cx = (double)(DeskMinX + DeskMaxX) * 0.5 - (double)(NekoX + BITMAP_WIDTH * ScaleFactor / 2);
+            double cy = (double)(DeskMinY + DeskMaxY) * 0.5 - (double)(NekoY + BITMAP_HEIGHT * ScaleFactor);
+            double cl = sqrt(cx * cx + cy * cy);
+            if (cl > 1e-6) {
+                ux = cx / cl;
+                uy = cy / cl;
             } else {
-                NekoMoveDx = (int)round((step * LargeX) / Length);
-                NekoMoveDy = (int)round((step * LargeY) / Length);
+                ux = 1.0;
+                uy = 0.0;
             }
         }
-    } else {
-        LastTargetDistance = 0.0;
+        double retreat = (double)MinDistance - Length;
+        double step = (retreat <= NekoSpeed) ? retreat : NekoSpeed;
+        NekoMoveDx = (int)round(step * ux);
+        NekoMoveDy = (int)round(step * uy);
+        if (NekoMoveDx == 0 && NekoMoveDy == 0) {
+            if (fabs(ux) >= fabs(uy)) {
+                NekoMoveDx = ux >= 0.0 ? 1 : -1;
+            } else {
+                NekoMoveDy = uy >= 0.0 ? 1 : -1;
+            }
+        }
+    } else if (Length == 0.0 || (MinDistance > 0 && Length <= (double)MinDistance + deadband)) {
+        MoveIntent = MOVE_INTENT_IDLE;
         NekoMoveDx = NekoMoveDy = 0;
+    } else if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_ATTENTION
+               && Length > (double)MaxDistance) {
+        MoveIntent = MOVE_INTENT_IDLE;
+        NekoMoveDx = NekoMoveDy = 0;
+    } else if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_COMFORT) {
+        double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+        if (Length > effMax) {
+            MoveIntent = MOVE_INTENT_CHASING;
+        } else if (MoveIntent != MOVE_INTENT_CHASING) {
+            MoveIntent = MOVE_INTENT_IDLE;
+            NekoMoveDx = NekoMoveDy = 0;
+        }
+
+        if (MoveIntent == MOVE_INTENT_CHASING) {
+            double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
+            double step = (remaining <= NekoSpeed) ? remaining : NekoSpeed;
+            NekoMoveDx = (int)round((step * LargeX) / Length);
+            NekoMoveDy = (int)round((step * LargeY) / Length);
+        }
+    } else {
+        MoveIntent = MOVE_INTENT_CHASING;
+        double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
+        double step = NekoSpeed;
+
+        if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_LEASH) {
+            double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+            if (Length > effMax) {
+                double overshoot = Length - effMax;
+                if (overshoot > step) {
+                    step = overshoot;
+                }
+            }
+        }
+
+        if (remaining <= step) {
+            NekoMoveDx = (int)round((remaining * LargeX) / Length);
+            NekoMoveDy = (int)round((remaining * LargeY) / Length);
+        } else {
+            NekoMoveDx = (int)round((step * LargeX) / Length);
+            NekoMoveDy = (int)round((step * LargeY) / Length);
+        }
     }
 }
 

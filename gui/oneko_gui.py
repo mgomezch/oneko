@@ -1102,13 +1102,13 @@ class SettingsDialog(QDialog):
         self._min_dist_spin.setSuffix(" px")
         self._min_dist_spin.setSpecialValueText("0 px (touch cursor)")
         self._min_dist_spin.setToolTip(
-            "Stop chasing once the cat is within this distance of the cursor."
+            "Personal space: stops chasing at this distance, and runs away if the cursor comes closer."
         )
         chase_form.addRow("Minimum distance:", self._min_dist_spin)
 
         self._max_mode_combo = QComboBox()
         self._max_mode_combo.addItem("Unlimited (always chase)", "off")
-        self._max_mode_combo.addItem("Comfort zone (start beyond max, stop within min)", "comfort")
+        self._max_mode_combo.addItem("Comfort zone (stay between min and max)", "comfort")
         self._max_mode_combo.addItem("Attention radius (only chase within max)", "attention")
         self._max_mode_combo.addItem("Elastic leash (catch up beyond max)", "leash")
         self._max_mode_combo.currentIndexChanged.connect(self._on_max_mode_changed)
@@ -1220,10 +1220,10 @@ class SettingsDialog(QDialog):
         if enabled and self._max_dist_spin.value() == 0:
             self._max_dist_spin.setValue(max(250, self._min_dist_spin.value() + 150))
         hints = {
-            "off": "Cat chases the cursor anywhere on screen until reaching minimum distance.",
-            "comfort": "Cat stays relaxed while cursor is within max distance, starts chasing once farther than max, and stops within min distance.",
-            "attention": "Cat only notices and chases the cursor when it is within max distance; ignores far-away movement.",
-            "leash": "Cat speeds up whenever the cursor gets farther than max distance so it never falls behind.",
+            "off": "Cat chases anywhere on screen down to min distance, and runs away if you get closer than min.",
+            "comfort": "Cat stays relaxed between min and max distance, runs away if closer than min, and chases if farther than max.",
+            "attention": "Cat chases within max distance, runs away if closer than min, and ignores cursor beyond max.",
+            "leash": "Cat speeds up whenever the cursor gets farther than max distance, and runs away if closer than min.",
         }
         self._max_mode_hint.setText(hints.get(mode, ""))
 
