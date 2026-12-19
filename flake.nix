@@ -22,8 +22,10 @@
 
             nativeBuildInputs = [
               pkgs.makeWrapper
+              pkgs.pkg-config
               pkgs.qt6.wrapQtAppsHook
               pkgs.python3
+              pkgs.wayland-scanner
             ];
 
             buildInputs = [
@@ -31,6 +33,9 @@
               pkgs.libxext
               pkgs.libxrandr
               pkgs.xorgproto
+              pkgs.wayland
+              pkgs.wayland-protocols
+              pkgs.wlr-protocols
               pkgs.qt6.qtbase
               pkgs.qt6.qtwayland
               pythonEnv
@@ -40,7 +45,10 @@
 
             buildPhase = ''
               runHook preBuild
-              make CC=$CC
+              make CC=$CC \
+                WAYLAND_SCANNER=wayland-scanner \
+                WAYLAND_PROTOCOLS_DIR=${pkgs.wayland-protocols}/share/wayland-protocols \
+                WLR_PROTOCOLS_DIR=${pkgs.wlr-protocols}/share/wlr-protocols
               runHook postBuild
             '';
 
@@ -99,10 +107,15 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
+            pkgs.pkg-config
             pkgs.libx11
             pkgs.libxext
             pkgs.libxrandr
             pkgs.xorgproto
+            pkgs.wayland
+            pkgs.wayland-scanner
+            pkgs.wayland-protocols
+            pkgs.wlr-protocols
             (pkgs.python3.withPackages (ps: [ ps.pyqt6 ps.pytest ]))
           ];
         };

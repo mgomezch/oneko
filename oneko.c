@@ -8,6 +8,9 @@ static char rcsid[] = "$Header: /home/sun/unix/kato/xsam/oneko/oneko.c,v 1.5 90/
 
 #include "oneko.h"
 #include "patchlevel.h"
+#ifdef USE_WAYLAND
+#include "wayland_backend.h"
+#endif
 /*
  *      グローバル変数
  */
@@ -81,9 +84,26 @@ int     HideOnFullscreen = False;       /*   hide on fullscreen */
 int     HideAnyMonitor = False;         /*   hide if any monitor is fullscreen */
 int     ManualHidden = False;           /*   manual hide state */
 int     IsHidden = False;               /*   actual mapped/unmapped hide state */
+int     ForceBackend = 0;               /*   0=auto, 1=wayland, 2=x11 */
+Bool    UseWayland = False;             /*   active backend */
 char    *ControlSocketPath = NULL;      /*   unix control socket path */
 int     XOffset=0,YOffset=0;            /* X and Y offsets for cat from mouse
                                            pointer. */
+
+int     DeskMinX = 0;
+int     DeskMinY = 0;
+int     DeskMaxX = 0;
+int     DeskMaxY = 0;
+
+Bool    ExternalPointerValid = False;
+int     ExternalPointerX = 0;
+int     ExternalPointerY = 0;
+
+Bool    ExternalFocusValid = False;
+int     ExternalFocusX = 0;
+int     ExternalFocusY = 0;
+int     ExternalFocusW = 0;
+int     ExternalFocusH = 0;
 
 /*
  *      XRandR monitor tracking, fullscreen state, and control socket
@@ -427,6 +447,9 @@ char    *resource;
 {
         char    *value;
 
+        if (theDisplay == NULL) {
+                return NULL;
+        }
         if (value = XGetDefault(theDisplay, ProgramName, resource)) {
                 return value;
         }
@@ -720,6 +743,27 @@ InitScreen(DisplayName)
   unsigned int          BorderWidth;
   int                           event_base, error_base;
 
+  if (ForceBackend == 1 || (ForceBackend == 0 && getenv("WAYLAND_DISPLAY") != NULL && !ToWindow)) {
+#ifdef USE_WAYLAND
+    GetResources();
+    if (WaylandInit(Foreground, Background, ReverseVideo, NoShape, ClickThrough, ScaleFactor)) {
+      UseWayland = True;
+      RefreshMonitors();
+      return;
+    }
+    if (ForceBackend == 1) {
+      fprintf(stderr, "%s: Failed to initialize Wayland layer-shell backend.\n", ProgramName);
+      exit(1);
+    }
+    fprintf(stderr, "%s: Wayland layer-shell unavailable, falling back to X11.\n", ProgramName);
+#else
+    if (ForceBackend == 1) {
+      fprintf(stderr, "%s: Built without Wayland support.\n", ProgramName);
+      exit(1);
+    }
+#endif
+  }
+
   if ((theDisplay = XOpenDisplay(DisplayName)) == NULL) {
     fprintf(stderr, "%s: Can't open display", ProgramName);
     if (DisplayName != NULL) {
@@ -857,6 +901,13 @@ RestoreCursor()
 
   CloseControlSocket();
 
+#ifdef USE_WAYLAND
+  if (UseWayland) {
+    WaylandCleanup();
+    UseWayland = False;
+  }
+#endif
+
   if (theDisplay != NULL) {
     if (!NoCursor) {
       theWindowAttributes.cursor = None;
@@ -911,13 +962,41 @@ HandleHideSignal(int sig)
 static void
 RefreshMonitors(void)
 {
+#ifdef USE_WAYLAND
+    if (UseWayland) {
+        WaylandMonitorInfo wlMons[MAX_MONITORS];
+        int minX = 0, minY = 0, maxX = 0, maxY = 0;
+        int count = WaylandGetMonitors(wlMons, MAX_MONITORS, &minX, &minY, &maxX, &maxY);
+        NumMonitors = 0;
+        for (int i = 0; i < count && NumMonitors < MAX_MONITORS; i++) {
+            snprintf(Monitors[NumMonitors].name,
+                     sizeof(Monitors[NumMonitors].name), "%s", wlMons[i].name);
+            Monitors[NumMonitors].x = wlMons[i].x;
+            Monitors[NumMonitors].y = wlMons[i].y;
+            Monitors[NumMonitors].width = wlMons[i].width;
+            Monitors[NumMonitors].height = wlMons[i].height;
+            NumMonitors++;
+        }
+        DeskMinX = minX;
+        DeskMinY = minY;
+        DeskMaxX = maxX > minX ? maxX : minX + 1920;
+        DeskMaxY = maxY > minY ? maxY : minY + 1080;
+        WindowWidth = (unsigned int)(DeskMaxX - DeskMinX);
+        WindowHeight = (unsigned int)(DeskMaxY - DeskMinY);
+        return;
+    }
+#endif
+
     Window tempRoot;
     int rx, ry;
     unsigned int border, depth;
 
     if (XGetGeometry(theDisplay, theRoot, &tempRoot, &rx, &ry,
                      &WindowWidth, &WindowHeight, &border, &depth)) {
-        /* Updated WindowWidth / WindowHeight */
+        DeskMinX = 0;
+        DeskMinY = 0;
+        DeskMaxX = (int)WindowWidth;
+        DeskMaxY = (int)WindowHeight;
     }
 
     NumMonitors = 0;
@@ -971,6 +1050,9 @@ IsOutputFullscreen(const char *name)
 static Bool
 CheckEwmhFullscreen(void)
 {
+    if (UseWayland || theDisplay == NULL) {
+        return False;
+    }
     if (AtomNetClientList == None || AtomNetWmState == None || AtomNetWmStateFullscreen == None) {
         return False;
     }
@@ -1252,6 +1334,27 @@ HandleControlCommand(int fd, char *line)
         }
         UpdateHiddenState();
         SendReply(fd, "OK\n");
+    } else if (strncmp(line, "POINTER ", 8) == 0) {
+        int px = 0, py = 0;
+        if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
+            ExternalPointerX = px;
+            ExternalPointerY = py;
+            ExternalPointerValid = True;
+        }
+        /* Silent fire-and-forget for high-frequency pointer updates. */
+    } else if (strcmp(line, "ACTIVE_WINDOW") == 0) {
+        ExternalFocusValid = False;
+    } else if (strncmp(line, "ACTIVE_WINDOW ", 14) == 0) {
+        int fx = 0, fy = 0, fw = 0, fh = 0;
+        if (sscanf(line + 14, "%d %d %d %d", &fx, &fy, &fw, &fh) == 4 && fw > 0 && fh > 0) {
+            ExternalFocusX = fx;
+            ExternalFocusY = fy;
+            ExternalFocusW = fw;
+            ExternalFocusH = fh;
+            ExternalFocusValid = True;
+        } else {
+            ExternalFocusValid = False;
+        }
     } else if (strcmp(line, "STATUS") == 0) {
         char outList[512];
         outList[0] = '\0';
@@ -1261,15 +1364,18 @@ HandleControlCommand(int fd, char *line)
             }
             strncat(outList, FullscreenOutputs[i], sizeof(outList) - strlen(outList) - 1);
         }
-        char reply[768];
+        char reply[896];
         snprintf(reply, sizeof(reply),
-                 "hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d pos=%d,%d monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d pos=%d,%d ptr=%d,%d monitors=%d fs_outputs=%s\n",
+                 UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
                  HideOnFullscreen ? 1 : 0,
                  HideAnyMonitor ? 1 : 0,
                  ScaleFactor,
                  NekoX, NekoY,
+                 ExternalPointerValid ? ExternalPointerX : MouseX,
+                 ExternalPointerValid ? ExternalPointerY : MouseY,
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -1397,6 +1503,20 @@ SetNekoState(SetValue)
  *      猫描画処理
  */
 
+static void
+LookupSpriteBits(GC *gcPtr, const char **pixelBitsOut, const char **maskBitsOut)
+{
+    for (BitmapGCData *p = BitmapGCDataTable; p->GCCreatePtr != NULL; p++) {
+        if (p->GCCreatePtr == gcPtr) {
+            *pixelBitsOut = p->PixelPattern[NekoMoyou];
+            *maskBitsOut = p->MaskPattern[NekoMoyou];
+            return;
+        }
+    }
+    *pixelBitsOut = BitmapGCDataTable[0].PixelPattern[NekoMoyou];
+    *maskBitsOut = BitmapGCDataTable[0].MaskPattern[NekoMoyou];
+}
+
 void
 DrawNeko(x, y, DrawAnime)
     int         x;
@@ -1413,6 +1533,20 @@ DrawNeko(x, y, DrawAnime)
         NekoLastGC = DrawGC;
         return;
     }
+
+#ifdef USE_WAYLAND
+    if (UseWayland) {
+        const char *pixBits = NULL;
+        const char *mskBits = NULL;
+        LookupSpriteBits(DrawAnime.TickGCPtr, &pixBits, &mskBits);
+        WaylandDrawFrame(x, y, pixBits, mskBits);
+        DontMapped = 0;
+        NekoLastX = x;
+        NekoLastY = y;
+        NekoLastGC = DrawGC;
+        return;
+    }
+#endif
 
     if ((x != NekoLastX) || (y != NekoLastY)
                 || (DrawGC != NekoLastGC) || DontMapped) {
@@ -1454,8 +1588,15 @@ UpdateHiddenState(void)
     Bool wantHidden = ShouldBeHidden();
 
     if (wantHidden && !IsHidden) {
-        XUnmapWindow(theDisplay, theWindow);
-        XFlush(theDisplay);
+#ifdef USE_WAYLAND
+        if (UseWayland) {
+            WaylandHide();
+        } else
+#endif
+        {
+            XUnmapWindow(theDisplay, theWindow);
+            XFlush(theDisplay);
+        }
         IsHidden = True;
         DontMapped = True;
     } else if (!wantHidden && IsHidden) {
@@ -1555,18 +1696,18 @@ IsWindowOver()
 {
     Bool        ReturnValue = False;
 
-    if (NekoY <= 0) {
-        NekoY = 0;
+    if (NekoY <= DeskMinY) {
+        NekoY = DeskMinY;
         ReturnValue = True;
-    } else if (NekoY >= WindowHeight - BITMAP_HEIGHT * ScaleFactor) {
-        NekoY = WindowHeight - BITMAP_HEIGHT * ScaleFactor;
+    } else if (NekoY >= DeskMaxY - BITMAP_HEIGHT * ScaleFactor) {
+        NekoY = DeskMaxY - BITMAP_HEIGHT * ScaleFactor;
         ReturnValue = True;
     }
-    if (NekoX <= 0) {
-        NekoX = 0;
+    if (NekoX <= DeskMinX) {
+        NekoX = DeskMinX;
         ReturnValue = True;
-    } else if (NekoX >= WindowWidth - BITMAP_WIDTH * ScaleFactor) {
-        NekoX = WindowWidth - BITMAP_WIDTH * ScaleFactor;
+    } else if (NekoX >= DeskMaxX - BITMAP_WIDTH * ScaleFactor) {
+        NekoX = DeskMaxX - BITMAP_WIDTH * ScaleFactor;
         ReturnValue = True;
     }
 
@@ -1622,11 +1763,19 @@ CalcDxDy()
     double              LargeX, LargeY;
     double              DoubleLength, Length;
 
-    XQueryPointer(theDisplay, theWindow,
-                   &QueryRoot, &QueryChild,
-                   &AbsoluteX, &AbsoluteY,
-                   &RelativeX, &RelativeY,
-                   &ModKeyMask);
+    if (ExternalPointerValid) {
+        AbsoluteX = ExternalPointerX;
+        AbsoluteY = ExternalPointerY;
+    } else if (!UseWayland && theDisplay != NULL) {
+        XQueryPointer(theDisplay, theWindow,
+                       &QueryRoot, &QueryChild,
+                       &AbsoluteX, &AbsoluteY,
+                       &RelativeX, &RelativeY,
+                       &ModKeyMask);
+    } else {
+        AbsoluteX = NekoX + (BITMAP_WIDTH * ScaleFactor) / 2 - XOffset;
+        AbsoluteY = NekoY + BITMAP_HEIGHT * ScaleFactor - YOffset;
+    }
 
     PrevMouseX = MouseX;
     PrevMouseY = MouseY;
@@ -1635,6 +1784,16 @@ CalcDxDy()
     MouseX = AbsoluteX+XOffset;
     MouseY = AbsoluteY+YOffset;
 
+    if (ToFocus && ExternalFocusValid && ExternalFocusW > 0 && ExternalFocusH > 0) {
+      if (MouseX < ExternalFocusX + BITMAP_WIDTH * ScaleFactor / 2)
+        LargeX = (double)(ExternalFocusX + XOffset - NekoX);
+      else if (MouseX > ExternalFocusX + ExternalFocusW - BITMAP_WIDTH * ScaleFactor / 2)
+        LargeX = (double)(ExternalFocusX + ExternalFocusW + XOffset - NekoX - BITMAP_WIDTH * ScaleFactor);
+      else
+        LargeX = (double)(MouseX - NekoX - BITMAP_WIDTH * ScaleFactor / 2);
+
+      LargeY = (double)(ExternalFocusY + YOffset - NekoY - BITMAP_HEIGHT * ScaleFactor);
+    } else if (!UseWayland && theDisplay != NULL) {
     if (ToFocus) {
       int               revert;
 
@@ -1710,6 +1869,11 @@ CalcDxDy()
       LargeX = (double)(MouseX - NekoX - BITMAP_WIDTH * ScaleFactor / 2);
       LargeY = (double)(MouseY - NekoY - BITMAP_HEIGHT * ScaleFactor);
     }
+    } /* end X11 target/focus block */
+    else {
+      LargeX = (double)(MouseX - NekoX - BITMAP_WIDTH * ScaleFactor / 2);
+      LargeY = (double)(MouseY - NekoY - BITMAP_HEIGHT * ScaleFactor);
+    }
 
     DoubleLength = LargeX * LargeX + LargeY * LargeY;
 
@@ -1751,17 +1915,17 @@ NekoThinkDraw()
         if (NekoStateCount < NEKO_STOP_TIME) {
             break;
         }
-        if (NekoMoveDx < 0 && NekoX <= 0) {
+        if (NekoMoveDx < 0 && NekoX <= DeskMinX) {
             SetNekoState(NEKO_L_TOGI);
         } else if (NekoMoveDx > 0
-                   && NekoX >= WindowWidth - BITMAP_WIDTH * ScaleFactor) {
+                   && NekoX >= DeskMaxX - BITMAP_WIDTH * ScaleFactor) {
             SetNekoState(NEKO_R_TOGI);
-        } else if ((NekoMoveDy < 0 && NekoY <= 0)
-                   || (ToFocus && theTarget != None && NekoY > MouseY)){
+        } else if ((NekoMoveDy < 0 && NekoY <= DeskMinY)
+                   || (ToFocus && (theTarget != None || ExternalFocusValid) && NekoY > MouseY)){
             SetNekoState(NEKO_U_TOGI);
         } else if ((NekoMoveDy > 0
-                    && NekoY >= WindowHeight - BITMAP_HEIGHT * ScaleFactor)
-                   || (ToFocus && theTarget != None 
+                    && NekoY >= DeskMaxY - BITMAP_HEIGHT * ScaleFactor)
+                   || (ToFocus && (theTarget != None || ExternalFocusValid)
                        &&  NekoY < MouseY - BITMAP_HEIGHT * ScaleFactor)){
             SetNekoState(NEKO_D_TOGI);
         } else {
@@ -1895,6 +2059,16 @@ ProcessKeyPress(theKeyEvent)
 Bool
 ProcessEvent()
 {
+#ifdef USE_WAYLAND
+    if (UseWayland) {
+        if (WaylandMonitorsDirty()) {
+            RefreshMonitors();
+            UpdateHiddenState();
+        }
+        return True;
+    }
+#endif
+
     XEvent      theEvent;
     Bool        ContinueState = True;
 
@@ -1942,10 +2116,10 @@ ProcessNeko()
 {
   /* 猫の初期化 */
 
-  NekoX = ((int)WindowWidth - BITMAP_WIDTH * ScaleFactor) / 2;
-  NekoY = ((int)WindowHeight - BITMAP_HEIGHT * ScaleFactor) / 2;
-  if (NekoX < 0) NekoX = 0;
-  if (NekoY < 0) NekoY = 0;
+  NekoX = DeskMinX + ((int)WindowWidth - BITMAP_WIDTH * ScaleFactor) / 2;
+  NekoY = DeskMinY + ((int)WindowHeight - BITMAP_HEIGHT * ScaleFactor) / 2;
+  if (NekoX < DeskMinX) NekoX = DeskMinX;
+  if (NekoY < DeskMinY) NekoY = DeskMinY;
 
   NekoLastX = NekoX;
   NekoLastY = NekoY;
@@ -1987,10 +2161,20 @@ ProcessNeko()
 
     struct pollfd pfds[2 + MAX_CONTROL_CLIENTS];
     int nfds = 0;
-    int xIdx = nfds++;
-    pfds[xIdx].fd = ConnectionNumber(theDisplay);
-    pfds[xIdx].events = POLLIN;
-    pfds[xIdx].revents = 0;
+    int dpyIdx = nfds++;
+#ifdef USE_WAYLAND
+    if (UseWayland) {
+      if (!WaylandPreparePoll()) {
+        break;
+      }
+      pfds[dpyIdx].fd = WaylandGetFd();
+    } else
+#endif
+    {
+      pfds[dpyIdx].fd = ConnectionNumber(theDisplay);
+    }
+    pfds[dpyIdx].events = POLLIN;
+    pfds[dpyIdx].revents = 0;
 
     int listenIdx = -1;
     if (ControlListenFd >= 0) {
@@ -2020,6 +2204,14 @@ ProcessNeko()
     }
 
     int ret = poll(pfds, (nfds_t)nfds, timeoutMs);
+#ifdef USE_WAYLAND
+    if (UseWayland) {
+      short rev = ret > 0 ? pfds[dpyIdx].revents : 0;
+      if (!WaylandFinishPoll(rev)) {
+        break;
+      }
+    }
+#endif
     if (ret > 0) {
       ProcessControlEvents(pfds, listenIdx, clientStartIdx);
       if (sleepForever && !CanSleepCompletelyWhileHidden()) {
@@ -2078,6 +2270,8 @@ char    *message[] = {
 "-hide-any-monitor      : Hide when fullscreen is active on any monitor.",
 "-start-hidden          : Start hidden until shown via control socket/SIGUSR2.",
 "-control-socket <path> : Unix domain socket for live hide/show & fullscreen control.",
+"-wayland               : Force native Wayland layer-shell backend.",
+"-x11                   : Force legacy X11 backend.",
 "-position <geometry>   : adjust position relative to mouse pointer.",
 "-debug                 : puts you in synchronous mode.",
 "-patchlevel            : print out your current patchlevel.",
@@ -2228,6 +2422,12 @@ GetArguments(argc, argv, theDisplayName)
     }
     else if (strcmp(argv[ArgCounter], "-start-hidden") == 0) {
       ManualHidden = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-wayland") == 0) {
+      ForceBackend = 1;
+    }
+    else if (strcmp(argv[ArgCounter], "-x11") == 0) {
+      ForceBackend = 2;
     }
     else if (strcmp(argv[ArgCounter], "-control-socket") == 0) {
       ArgCounter++;

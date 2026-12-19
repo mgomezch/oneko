@@ -1,5 +1,7 @@
 oneko
 *.o
+*-client-protocol.c
+*-client-protocol.h
 result
 result-*
 __pycache__/

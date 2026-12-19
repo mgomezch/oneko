@@ -253,6 +253,14 @@ class OnekoDBusObject(QObject):
         outputs = [tok.strip() for tok in outputs_csv.split(",") if tok.strip()]
         self._controller.set_fullscreen_outputs(outputs)
 
+    @pyqtSlot(int, int)
+    def SetCursorPos(self, x: int, y: int) -> None:
+        self._controller.set_cursor_pos(x, y)
+
+    @pyqtSlot(int, int, int, int)
+    def SetActiveWindow(self, x: int, y: int, width: int, height: int) -> None:
+        self._controller.set_active_window(x, y, width, height)
+
     @pyqtSlot()
     def OpenSettings(self) -> None:
         self._controller.request_open_settings.emit()
@@ -359,6 +367,9 @@ class OnekoController(QObject):
         self.manual_hidden: bool = False
         self.fullscreen_outputs: List[str] = []
         self.kwin_active: bool = False
+        self._last_cursor: Optional[tuple[int, int]] = None
+        self._last_active_window: Optional[tuple[int, int, int, int]] = None
+        self._stream_sock: Optional[socket.socket] = None
         self._stopping: bool = False
         self._restarting: bool = False
         self._sync_attempts: int = 0
@@ -402,7 +413,39 @@ class OnekoController(QObject):
         self._sync_timer.start(100)
         self.state_changed.emit()
 
+    def _close_stream_socket(self) -> None:
+        if self._stream_sock is not None:
+            try:
+                self._stream_sock.close()
+            except OSError:
+                pass
+            self._stream_sock = None
+
+    def _send_stream_line(self, line: str) -> bool:
+        if not self.socket_path.exists():
+            self._close_stream_socket()
+            return False
+        payload = (line + "\n").encode("utf-8")
+        for _ in range(2):
+            if self._stream_sock is None:
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.2)
+                    s.connect(str(self.socket_path))
+                    s.setblocking(False)
+                    self._stream_sock = s
+                except OSError:
+                    self._close_stream_socket()
+                    return False
+            try:
+                self._stream_sock.sendall(payload)
+                return True
+            except OSError:
+                self._close_stream_socket()
+        return False
+
     def _stop_child(self) -> None:
+        self._close_stream_socket()
         if self._proc.state() == QProcess.ProcessState.NotRunning:
             return
         self._send_command("QUIT")
@@ -456,8 +499,27 @@ class OnekoController(QObject):
             joined = " ".join(self.fullscreen_outputs)
             cmd = f"FULLSCREEN_OUTPUTS {joined}".rstrip()
             self._send_command(cmd)
+        if self._last_cursor is not None:
+            self._send_stream_line(f"POINTER {self._last_cursor[0]} {self._last_cursor[1]}")
+        if self._last_active_window is not None:
+            x, y, w, h = self._last_active_window
+            if w > 0 and h > 0:
+                self._send_stream_line(f"ACTIVE_WINDOW {x} {y} {w} {h}")
+            else:
+                self._send_stream_line("ACTIVE_WINDOW")
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def set_cursor_pos(self, x: int, y: int) -> None:
+        self._last_cursor = (int(x), int(y))
+        self._send_stream_line(f"POINTER {int(x)} {int(y)}")
+
+    def set_active_window(self, x: int, y: int, width: int, height: int) -> None:
+        self._last_active_window = (int(x), int(y), int(width), int(height))
+        if width > 0 and height > 0:
+            self._send_stream_line(f"ACTIVE_WINDOW {int(x)} {int(y)} {int(width)} {int(height)}")
+        else:
+            self._send_stream_line("ACTIVE_WINDOW")
 
     def set_fullscreen_outputs(self, outputs: List[str]) -> None:
         self.kwin_active = True
@@ -1015,8 +1077,11 @@ class SettingsDialog(QDialog):
         self._preview.set_preview_config(cfg)
 
     def _refresh_status(self) -> None:
-        kwin_note = "KWin Wayland watcher active" if self._controller.kwin_active else "X11 EWMH fallback"
-        self._status_label.setText(f"Status: {self._controller.status_summary()}  •  {kwin_note}")
+        if os.environ.get("WAYLAND_DISPLAY"):
+            backend_note = "Wayland native • KWin bridge active" if self._controller.kwin_active else "Wayland native"
+        else:
+            backend_note = "X11 • KWin bridge active" if self._controller.kwin_active else "X11 EWMH fallback"
+        self._status_label.setText(f"Status: {self._controller.status_summary()}  •  {backend_note}")
 
     def _on_reset_defaults(self) -> None:
         self.load_from_config(DEFAULT_CONFIG)
