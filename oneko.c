@@ -73,6 +73,14 @@ long    IntervalTime = 0L;              /*   time       */
 double  NekoSpeed = (double)0;          /*   speed      */
 int     ScaleFactor = NOTDEFINED;       /*   scale      */
 int     IdleSpace = 0;                  /*   idle       */
+int     MinDistance = 0;                /*   min chase stop distance */
+int     MaxDistance = 0;                /*   max chase distance (0=off) */
+#define MAX_DIST_OFF       0
+#define MAX_DIST_COMFORT   1
+#define MAX_DIST_ATTENTION 2
+#define MAX_DIST_LEASH     3
+int     MaxDistanceMode = MAX_DIST_OFF; /*   max distance behavior mode */
+Bool    PersistentSleep = False;        /*   only wake from sleep on cursor touch */
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
@@ -160,6 +168,15 @@ int     MouseY;                 /* マウスＹ座標 */
 int     PrevMouseX = 0;         /* 直前のマウスＸ座標 */
 int     PrevMouseY = 0;         /* 直前のマウスＹ座標 */
 Window  PrevTarget = None;      /* 直前の目標ウィンドウのＩＤ */
+
+int     RawMouseX = 0;
+int     RawMouseY = 0;
+int     PrevRawMouseX = 0;
+int     PrevRawMouseY = 0;
+Bool    HaveRawMouse = False;
+Bool    PendingSleepTouch = False;
+double  LastTargetDistance = 0.0;
+double  PrevTargetDistance = 0.0;
 
 int     NekoX;                  /* 猫Ｘ座標 */
 int     NekoY;                  /* 猫Ｙ座標 */
@@ -1036,6 +1053,90 @@ RectsIntersect(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
     return (ax < bx + bw) && (ax + aw > bx) && (ay < by + bh) && (ay + ah > by);
 }
 
+static const char *
+MaxDistanceModeName(int mode)
+{
+    switch (mode) {
+    case MAX_DIST_COMFORT:   return "comfort";
+    case MAX_DIST_ATTENTION: return "attention";
+    case MAX_DIST_LEASH:     return "leash";
+    default:                 return "off";
+    }
+}
+
+static int
+ParseMaxDistanceMode(const char *s)
+{
+    if (s == NULL) return MAX_DIST_OFF;
+    if (strcmp(s, "comfort") == 0 || strcmp(s, "hysteresis") == 0) return MAX_DIST_COMFORT;
+    if (strcmp(s, "attention") == 0 || strcmp(s, "radius") == 0) return MAX_DIST_ATTENTION;
+    if (strcmp(s, "leash") == 0 || strcmp(s, "tether") == 0) return MAX_DIST_LEASH;
+    return MAX_DIST_OFF;
+}
+
+static Bool
+SegmentIntersectsRect(double x0, double y0, double x1, double y1,
+                      double rx, double ry, double rw, double rh)
+{
+    double minX = rx, maxX = rx + rw;
+    double minY = ry, maxY = ry + rh;
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double t0 = 0.0, t1 = 1.0;
+
+    double p[4] = { -dx, dx, -dy, dy };
+    double q[4] = { x0 - minX, maxX - x0, y0 - minY, maxY - y0 };
+
+    for (int i = 0; i < 4; i++) {
+        if (p[i] == 0.0) {
+            if (q[i] < 0.0) return False;
+        } else {
+            double r = q[i] / p[i];
+            if (p[i] < 0.0) {
+                if (r > t1) return False;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return False;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    return t0 <= t1 ? True : False;
+}
+
+static Bool
+CheckPointerTouchCat(int x0, int y0, int x1, int y1)
+{
+    if (x0 == x1 && y0 == y1) {
+        return False;
+    }
+    double catW = (double)(BITMAP_WIDTH * ScaleFactor);
+    double catH = (double)(BITMAP_HEIGHT * ScaleFactor);
+    /* Inset by 1px so resting at the default bottom-center anchor (y = NekoY + catH)
+     * and moving away from the sleeping cat does not trigger a false wake. */
+    double inset = (catW > 4.0 && catH > 4.0) ? 1.0 : 0.0;
+    return SegmentIntersectsRect((double)x0, (double)y0, (double)x1, (double)y1,
+                                 (double)NekoX + inset, (double)NekoY + inset,
+                                 catW - 2.0 * inset, catH - 2.0 * inset);
+}
+
+static Bool
+WouldMoveBeBlocked(void)
+{
+    if (NekoMoveDx == 0 && NekoMoveDy == 0) {
+        return True;
+    }
+    int nx = NekoX + NekoMoveDx;
+    int ny = NekoY + NekoMoveDy;
+    int maxX = DeskMaxX - BITMAP_WIDTH * ScaleFactor;
+    int maxY = DeskMaxY - BITMAP_HEIGHT * ScaleFactor;
+    if (nx < DeskMinX) nx = DeskMinX;
+    if (nx > maxX) nx = maxX;
+    if (ny < DeskMinY) ny = DeskMinY;
+    if (ny > maxY) ny = maxY;
+    return (nx == NekoX && ny == NekoY) ? True : False;
+}
+
 static Bool
 IsOutputFullscreen(const char *name)
 {
@@ -1334,9 +1435,29 @@ HandleControlCommand(int fd, char *line)
         }
         UpdateHiddenState();
         SendReply(fd, "OK\n");
+    } else if (strncmp(line, "CHASE_CONFIG ", 13) == 0) {
+        int minD = MinDistance, maxD = MaxDistance, persist = PersistentSleep ? 1 : 0;
+        char modeBuf[32] = "off";
+        if (sscanf(line + 13, "%d %d %31s %d", &minD, &maxD, modeBuf, &persist) == 4) {
+            MinDistance = minD < 0 ? 0 : minD;
+            MaxDistance = maxD < 0 ? 0 : maxD;
+            MaxDistanceMode = ParseMaxDistanceMode(modeBuf);
+            PersistentSleep = persist ? True : False;
+            PendingSleepTouch = False;
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR invalid CHASE_CONFIG\n");
+        }
     } else if (strncmp(line, "POINTER ", 8) == 0) {
         int px = 0, py = 0;
         if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
+            if (NekoState == NEKO_SLEEP && PersistentSleep && !IsHidden) {
+                int oldX = ExternalPointerValid ? ExternalPointerX : px;
+                int oldY = ExternalPointerValid ? ExternalPointerY : py;
+                if (CheckPointerTouchCat(oldX, oldY, px, py)) {
+                    PendingSleepTouch = True;
+                }
+            }
             ExternalPointerX = px;
             ExternalPointerY = py;
             ExternalPointerValid = True;
@@ -1364,18 +1485,23 @@ HandleControlCommand(int fd, char *line)
             }
             strncat(outList, FullscreenOutputs[i], sizeof(outList) - strlen(outList) - 1);
         }
-        char reply[896];
+        char reply[1024];
         snprintf(reply, sizeof(reply),
-                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d pos=%d,%d ptr=%d,%d monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d monitors=%d fs_outputs=%s\n",
                  UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
                  HideOnFullscreen ? 1 : 0,
                  HideAnyMonitor ? 1 : 0,
                  ScaleFactor,
+                 NekoState,
                  NekoX, NekoY,
                  ExternalPointerValid ? ExternalPointerX : MouseX,
                  ExternalPointerValid ? ExternalPointerY : MouseY,
+                 MinDistance,
+                 MaxDistance,
+                 MaxDistanceModeName(MaxDistanceMode),
+                 PersistentSleep ? 1 : 0,
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -1494,6 +1620,7 @@ SetNekoState(SetValue)
 {
     NekoTickCount = 0;
     NekoStateCount = 0;
+    PendingSleepTouch = False;
 
     NekoState = SetValue;
 }
@@ -1737,15 +1864,66 @@ IsNekoDontMove()
 Bool
 IsNekoMoveStart()
 {
-    if ((PrevMouseX >= MouseX - IdleSpace
-         && PrevMouseX <= MouseX + IdleSpace) &&
-         (PrevMouseY >= MouseY - IdleSpace 
-         && PrevMouseY <= MouseY + IdleSpace) &&
-        (PrevTarget == theTarget)) {
-        return(False);
-    } else {
-        return(True);
+    /* Persistent sleeping: once asleep, only wake when the cursor actually passes over the cat. */
+    if (NekoState == NEKO_SLEEP && PersistentSleep) {
+        Bool touched = PendingSleepTouch;
+        PendingSleepTouch = False;
+        if (!touched && HaveRawMouse) {
+            touched = CheckPointerTouchCat(PrevRawMouseX, PrevRawMouseY, RawMouseX, RawMouseY);
+        }
+        return touched;
     }
+
+    Bool mouseMoved = !((PrevMouseX >= MouseX - IdleSpace
+                         && PrevMouseX <= MouseX + IdleSpace) &&
+                        (PrevMouseY >= MouseY - IdleSpace
+                         && PrevMouseY <= MouseY + IdleSpace) &&
+                        (PrevTarget == theTarget));
+
+    if (MinDistance > 0 && LastTargetDistance <= (double)MinDistance) {
+        return False;
+    }
+
+    Bool isWallScratch = (NekoState == NEKO_U_TOGI || NekoState == NEKO_D_TOGI
+                          || NekoState == NEKO_L_TOGI || NekoState == NEKO_R_TOGI);
+
+    if (MaxDistance > 0 && MaxDistanceMode != MAX_DIST_OFF) {
+        double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+
+        if (MaxDistanceMode == MAX_DIST_COMFORT) {
+            if (LastTargetDistance <= effMax) {
+                return False;
+            }
+            if (WouldMoveBeBlocked()) {
+                return False;
+            }
+            return isWallScratch ? mouseMoved : True;
+        }
+        if (MaxDistanceMode == MAX_DIST_ATTENTION) {
+            if (LastTargetDistance > (double)MaxDistance) {
+                return False;
+            }
+            if (WouldMoveBeBlocked()) {
+                return False;
+            }
+            /* Wake on mouse motion inside attention radius, or on newly entering the radius. */
+            if (PrevTargetDistance > (double)MaxDistance) {
+                return True;
+            }
+            return mouseMoved;
+        }
+        if (MaxDistanceMode == MAX_DIST_LEASH) {
+            if (LastTargetDistance > effMax && !WouldMoveBeBlocked()) {
+                return True;
+            }
+        }
+    }
+
+    if (MinDistance > 0 && WouldMoveBeBlocked()) {
+        return False;
+    }
+
+    return mouseMoved;
 }
 
 
@@ -1776,6 +1954,17 @@ CalcDxDy()
         AbsoluteX = NekoX + (BITMAP_WIDTH * ScaleFactor) / 2 - XOffset;
         AbsoluteY = NekoY + BITMAP_HEIGHT * ScaleFactor - YOffset;
     }
+
+    if (HaveRawMouse) {
+        PrevRawMouseX = RawMouseX;
+        PrevRawMouseY = RawMouseY;
+    } else {
+        PrevRawMouseX = AbsoluteX;
+        PrevRawMouseY = AbsoluteY;
+        HaveRawMouse = True;
+    }
+    RawMouseX = AbsoluteX;
+    RawMouseY = AbsoluteY;
 
     PrevMouseX = MouseX;
     PrevMouseY = MouseY;
@@ -1876,17 +2065,41 @@ CalcDxDy()
     }
 
     DoubleLength = LargeX * LargeX + LargeY * LargeY;
+    PrevTargetDistance = LastTargetDistance;
 
     if (DoubleLength != (double)0) {
         Length = sqrt(DoubleLength);
-        if (Length <= NekoSpeed) {
-            NekoMoveDx = (int)LargeX;
-            NekoMoveDy = (int)LargeY;
+        LastTargetDistance = Length;
+
+        if (MinDistance > 0 && Length <= (double)MinDistance) {
+            NekoMoveDx = NekoMoveDy = 0;
+        } else if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_ATTENTION
+                   && Length > (double)MaxDistance) {
+            NekoMoveDx = NekoMoveDy = 0;
         } else {
-            NekoMoveDx = (int)((NekoSpeed * LargeX) / Length);
-            NekoMoveDy = (int)((NekoSpeed * LargeY) / Length);
+            double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
+            double step = NekoSpeed;
+
+            if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_LEASH) {
+                double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+                if (Length > effMax) {
+                    double overshoot = Length - effMax;
+                    if (overshoot > step) {
+                        step = overshoot;
+                    }
+                }
+            }
+
+            if (remaining <= step) {
+                NekoMoveDx = (int)round((remaining * LargeX) / Length);
+                NekoMoveDy = (int)round((remaining * LargeY) / Length);
+            } else {
+                NekoMoveDx = (int)round((step * LargeX) / Length);
+                NekoMoveDy = (int)round((step * LargeY) / Length);
+            }
         }
     } else {
+        LastTargetDistance = 0.0;
         NekoMoveDx = NekoMoveDy = 0;
     }
 }
@@ -2258,6 +2471,10 @@ char    *message[] = {
 "-scale <scale>         : Nearest-neighbor integer scale factor (1-16)",
 "-time <microseconds>",
 "-idle <dots>",
+"-min-distance <px>     : Minimum stop distance from cursor (0 = default).",
+"-max-distance <px>     : Maximum distance threshold for chasing mode (0 = off).",
+"-max-distance-mode <m> : Max distance behavior: off, comfort, attention, leash.",
+"-persistent-sleep      : While sleeping, only wake when cursor passes over cat.",
 "-name <name>           : set window name of neko.",
 "-towindow              : Neko chases selected window.",
 "-toname <name>         : Neko chases specified window.",
@@ -2363,6 +2580,38 @@ GetArguments(argc, argv, theDisplayName)
         fprintf(stderr, "%s: -idle option error.\n", ProgramName);
         exit(1);
       }
+    }
+    else if (strcmp(argv[ArgCounter], "-min-distance") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        MinDistance = atoi(argv[ArgCounter]);
+        if (MinDistance < 0) MinDistance = 0;
+      } else {
+        fprintf(stderr, "%s: -min-distance option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-max-distance") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        MaxDistance = atoi(argv[ArgCounter]);
+        if (MaxDistance < 0) MaxDistance = 0;
+      } else {
+        fprintf(stderr, "%s: -max-distance option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-max-distance-mode") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        MaxDistanceMode = ParseMaxDistanceMode(argv[ArgCounter]);
+      } else {
+        fprintf(stderr, "%s: -max-distance-mode option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-persistent-sleep") == 0) {
+      PersistentSleep = True;
     }
     else if (strcmp(argv[ArgCounter], "-name") == 0) {
       ArgCounter++;

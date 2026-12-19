@@ -94,6 +94,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "speed": 13,
     "interval_ms": 125,
     "idle": 6,
+    "min_distance": 0,
+    "max_distance": 0,
+    "max_distance_mode": "off",  # "off" | "comfort" | "attention" | "leash"
+    "persistent_sleep": False,
     "offset_x": 0,
     "offset_y": 0,
     "follow_mode": "cursor",  # "cursor" | "focus" | "window_name"
@@ -175,6 +179,11 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["speed"] = max(1, min(200, int(out["speed"])))
     out["interval_ms"] = max(20, min(2000, int(out["interval_ms"])))
     out["idle"] = max(1, min(200, int(out["idle"])))
+    out["min_distance"] = max(0, min(2000, int(out["min_distance"])))
+    out["max_distance"] = max(0, min(5000, int(out["max_distance"])))
+    if out["max_distance_mode"] not in ("off", "comfort", "attention", "leash"):
+        out["max_distance_mode"] = "off"
+    out["persistent_sleep"] = bool(out["persistent_sleep"])
     out["offset_x"] = max(-500, min(500, int(out["offset_x"])))
     out["offset_y"] = max(-500, min(500, int(out["offset_y"])))
     if out["follow_mode"] not in ("cursor", "focus", "window_name"):
@@ -230,6 +239,13 @@ def build_oneko_args(
         args.extend(["-toname", cfg["target_window_name"]])
     if cfg["clickthrough"]:
         args.append("-clickthrough")
+    if cfg["min_distance"] > 0:
+        args.extend(["-min-distance", str(cfg["min_distance"])])
+    if cfg["max_distance_mode"] != "off" and cfg["max_distance"] > 0:
+        args.extend(["-max-distance", str(cfg["max_distance"])])
+        args.extend(["-max-distance-mode", str(cfg["max_distance_mode"])])
+    if cfg["persistent_sleep"]:
+        args.append("-persistent-sleep")
     if cfg["nocursor"]:
         args.append("-nocursor")
     if cfg["hide_on_fullscreen"]:
@@ -507,6 +523,12 @@ class OnekoController(QObject):
                 self._send_stream_line(f"ACTIVE_WINDOW {x} {y} {w} {h}")
             else:
                 self._send_stream_line("ACTIVE_WINDOW")
+        self._send_command(
+            f"CHASE_CONFIG {int(self.config['min_distance'])} "
+            f"{int(self.config['max_distance'])} "
+            f"{self.config['max_distance_mode']} "
+            f"{1 if self.config['persistent_sleep'] else 0}"
+        )
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
 
@@ -533,6 +555,12 @@ class OnekoController(QObject):
 
     def set_manual_hidden(self, hidden: bool) -> None:
         self.manual_hidden = bool(hidden)
+        self._send_command(
+            f"CHASE_CONFIG {int(self.config['min_distance'])} "
+            f"{int(self.config['max_distance'])} "
+            f"{self.config['max_distance_mode']} "
+            f"{1 if self.config['persistent_sleep'] else 0}"
+        )
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
 
@@ -545,7 +573,14 @@ class OnekoController(QObject):
         self.config = clean
         save_config(clean)
 
-        live_only_keys = {"hide_on_fullscreen", "fullscreen_scope"}
+        live_only_keys = {
+            "hide_on_fullscreen",
+            "fullscreen_scope",
+            "min_distance",
+            "max_distance",
+            "max_distance_mode",
+            "persistent_sleep",
+        }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
 
         if not changed_keys:
@@ -554,6 +589,12 @@ class OnekoController(QObject):
             self._send_command(f"AUTO_HIDE {1 if clean['hide_on_fullscreen'] else 0}")
             self._send_command(
                 f"AUTO_HIDE_ANY {1 if clean['fullscreen_scope'] == 'any_monitor' else 0}"
+            )
+            self._send_command(
+                f"CHASE_CONFIG {int(clean['min_distance'])} "
+                f"{int(clean['max_distance'])} "
+                f"{clean['max_distance_mode']} "
+                f"{1 if clean['persistent_sleep'] else 0}"
             )
             self.state_changed.emit()
         else:
@@ -925,6 +966,48 @@ class SettingsDialog(QDialog):
         form.addRow("Target window title:", self._target_name_edit)
 
         layout.addLayout(form)
+
+        # Chasing distances & sleeping behavior
+        chase_group = QGroupBox("Chasing distances && sleeping")
+        chase_form = QFormLayout(chase_group)
+        chase_form.setSpacing(8)
+
+        self._min_dist_spin = QSpinBox()
+        self._min_dist_spin.setRange(0, 2000)
+        self._min_dist_spin.setSingleStep(10)
+        self._min_dist_spin.setSuffix(" px")
+        self._min_dist_spin.setSpecialValueText("0 px (touch cursor)")
+        self._min_dist_spin.setToolTip(
+            "Stop chasing once the cat is within this distance of the cursor."
+        )
+        chase_form.addRow("Minimum distance:", self._min_dist_spin)
+
+        self._max_mode_combo = QComboBox()
+        self._max_mode_combo.addItem("Unlimited (always chase)", "off")
+        self._max_mode_combo.addItem("Comfort zone (start beyond max, stop within min)", "comfort")
+        self._max_mode_combo.addItem("Attention radius (only chase within max)", "attention")
+        self._max_mode_combo.addItem("Elastic leash (catch up beyond max)", "leash")
+        self._max_mode_combo.currentIndexChanged.connect(self._on_max_mode_changed)
+        chase_form.addRow("Maximum distance mode:", self._max_mode_combo)
+
+        self._max_dist_spin = QSpinBox()
+        self._max_dist_spin.setRange(0, 5000)
+        self._max_dist_spin.setSingleStep(20)
+        self._max_dist_spin.setSuffix(" px")
+        self._max_dist_spin.setSpecialValueText("0 px (disabled)")
+        chase_form.addRow("Maximum distance:", self._max_dist_spin)
+
+        self._max_mode_hint = QLabel()
+        self._max_mode_hint.setWordWrap(True)
+        self._max_mode_hint.setStyleSheet("color: palette(placeholderText); font-size: 11px;")
+        chase_form.addRow("", self._max_mode_hint)
+
+        self._persist_sleep_check = QCheckBox(
+            "Persistent sleeping (while asleep, only wake when cursor passes over the cat)"
+        )
+        chase_form.addRow("", self._persist_sleep_check)
+
+        layout.addWidget(chase_group)
         layout.addStretch(1)
         return page
 
@@ -1006,6 +1089,20 @@ class SettingsDialog(QDialog):
         is_named = self._follow_combo.currentData() == "window_name"
         self._target_name_edit.setEnabled(is_named)
 
+    def _on_max_mode_changed(self) -> None:
+        mode = str(self._max_mode_combo.currentData())
+        enabled = mode != "off"
+        self._max_dist_spin.setEnabled(enabled)
+        if enabled and self._max_dist_spin.value() == 0:
+            self._max_dist_spin.setValue(max(250, self._min_dist_spin.value() + 150))
+        hints = {
+            "off": "Cat chases the cursor anywhere on screen until reaching minimum distance.",
+            "comfort": "Cat stays relaxed while cursor is within max distance, starts chasing once farther than max, and stops within min distance.",
+            "attention": "Cat only notices and chases the cursor when it is within max distance; ignores far-away movement.",
+            "leash": "Cat speeds up whenever the cursor gets farther than max distance so it never falls behind.",
+        }
+        self._max_mode_hint.setText(hints.get(mode, ""))
+
     def load_from_config(self, cfg: Dict[str, Any]) -> None:
         idx = self._char_combo.findData(cfg["character"])
         self._char_combo.setCurrentIndex(max(0, idx))
@@ -1021,6 +1118,14 @@ class SettingsDialog(QDialog):
         self._speed_spin.setEnabled(not bool(cfg["auto_speed"]))
         self._interval_spin.setValue(int(cfg["interval_ms"]))
         self._idle_spin.setValue(int(cfg["idle"]))
+        self._min_dist_spin.setValue(int(cfg["min_distance"]))
+        midx = self._max_mode_combo.findData(cfg["max_distance_mode"])
+        self._max_mode_combo.blockSignals(True)
+        self._max_mode_combo.setCurrentIndex(max(0, midx))
+        self._max_mode_combo.blockSignals(False)
+        self._max_dist_spin.setValue(int(cfg["max_distance"]))
+        self._on_max_mode_changed()
+        self._persist_sleep_check.setChecked(bool(cfg["persistent_sleep"]))
         self._offset_x_spin.setValue(int(cfg["offset_x"]))
         self._offset_y_spin.setValue(int(cfg["offset_y"]))
 
@@ -1054,6 +1159,10 @@ class SettingsDialog(QDialog):
                 "speed": self._speed_spin.value(),
                 "interval_ms": self._interval_spin.value(),
                 "idle": self._idle_spin.value(),
+                "min_distance": self._min_dist_spin.value(),
+                "max_distance": self._max_dist_spin.value(),
+                "max_distance_mode": self._max_mode_combo.currentData(),
+                "persistent_sleep": self._persist_sleep_check.isChecked(),
                 "offset_x": self._offset_x_spin.value(),
                 "offset_y": self._offset_y_spin.value(),
                 "follow_mode": self._follow_combo.currentData(),
@@ -1125,6 +1234,13 @@ class OnekoTrayApp(QObject):
         self._hide_fs_action.setCheckable(True)
         self._hide_fs_action.triggered.connect(self._on_toggle_hide_fs)
         self._menu.addAction(self._hide_fs_action)
+
+        self._persist_sleep_action = QAction("Persistent sleeping", self._menu)
+        self._persist_sleep_action.setCheckable(True)
+        self._persist_sleep_action.triggered.connect(
+            lambda checked: self._quick_set("persistent_sleep", bool(checked))
+        )
+        self._menu.addAction(self._persist_sleep_action)
 
         self._menu.addSeparator()
 
@@ -1216,6 +1332,10 @@ class OnekoTrayApp(QObject):
         self._hide_fs_action.blockSignals(True)
         self._hide_fs_action.setChecked(bool(cfg["hide_on_fullscreen"]))
         self._hide_fs_action.blockSignals(False)
+
+        self._persist_sleep_action.blockSignals(True)
+        self._persist_sleep_action.setChecked(bool(cfg["persistent_sleep"]))
+        self._persist_sleep_action.blockSignals(False)
 
         act = self._char_actions.get(str(cfg["character"]))
         if act is not None:

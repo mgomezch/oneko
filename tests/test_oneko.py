@@ -70,6 +70,10 @@ def test_build_oneko_args_defaults_and_overrides() -> None:
             "fullscreen_scope": "any_monitor",
             "clickthrough": False,
             "nocursor": False,
+            "min_distance": 75,
+            "max_distance": 320,
+            "max_distance_mode": "comfort",
+            "persistent_sleep": True,
         }
     )
     args2 = oneko_gui.build_oneko_args(custom, sock, manual_hidden=True)
@@ -79,6 +83,10 @@ def test_build_oneko_args_defaults_and_overrides() -> None:
     assert args2[args2.index("-time") + 1] == "250000"
     assert args2[args2.index("-idle") + 1] == "12"
     assert args2[args2.index("-position") + 1] == "-10+25"
+    assert args2[args2.index("-min-distance") + 1] == "75"
+    assert args2[args2.index("-max-distance") + 1] == "320"
+    assert args2[args2.index("-max-distance-mode") + 1] == "comfort"
+    assert "-persistent-sleep" in args2
     assert "-tofocus" in args2
     assert "-rv" in args2
     assert "-noshape" in args2
