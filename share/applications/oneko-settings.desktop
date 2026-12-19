@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Oneko Settings
+GenericName=Desktop Pet Settings
+Comment=Configure character, colors, pixel scale, and fullscreen auto-hide for Oneko
+Exec=oneko-settings
+Icon=oneko
+Terminal=false
+Categories=Utility;DesktopSettings;Amusement;
+Keywords=oneko;cat;neko;pet;cursor;toy;
+StartupNotify=false

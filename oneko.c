@@ -75,8 +75,55 @@ int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
 int     ToWindow = NOTDEFINED;          /*   towindow   */
 int     ToFocus = NOTDEFINED;           /*   tofocus    */
+int     ClickThrough = False;           /*   clickthrough */
+int     NoCursor = False;               /*   nocursor   */
+int     HideOnFullscreen = False;       /*   hide on fullscreen */
+int     HideAnyMonitor = False;         /*   hide if any monitor is fullscreen */
+int     ManualHidden = False;           /*   manual hide state */
+int     IsHidden = False;               /*   actual mapped/unmapped hide state */
+char    *ControlSocketPath = NULL;      /*   unix control socket path */
 int     XOffset=0,YOffset=0;            /* X and Y offsets for cat from mouse
                                            pointer. */
+
+/*
+ *      XRandR monitor tracking, fullscreen state, and control socket
+ */
+
+#define MAX_MONITORS        32
+#define MAX_FS_OUTPUTS      32
+#define MAX_CONTROL_CLIENTS 8
+#define CONTROL_BUF_SIZE    1024
+
+typedef struct {
+    char name[128];
+    int x, y, width, height;
+} MonitorRect;
+
+MonitorRect Monitors[MAX_MONITORS];
+int         NumMonitors = 0;
+Bool        HasRandr = False;
+int         RandrEventBase = 0;
+int         RandrErrorBase = 0;
+
+Bool        ExternalFullscreenSource = False;
+char        FullscreenOutputs[MAX_FS_OUTPUTS][128];
+int         NumFullscreenOutputs = 0;
+
+Atom        AtomNetClientList = None;
+Atom        AtomNetWmState = None;
+Atom        AtomNetWmStateFullscreen = None;
+Bool        CheckingEwmh = False;
+
+int         ControlListenFd = -1;
+typedef struct {
+    int fd;
+    char buf[CONTROL_BUF_SIZE];
+    size_t len;
+} ControlClient;
+ControlClient ControlClients[MAX_CONTROL_CLIENTS];
+
+static volatile sig_atomic_t GotQuitSignal = 0;
+static volatile sig_atomic_t PendingHideSignal = 0; /* 1=hide, 2=show */
 /*
  *      いろいろな状態変数
  */
@@ -267,11 +314,19 @@ Animation       AnimationPattern[][2] =
     { &RightTogi2GC, &RightTogi2Msk } },        /* NekoState == NEKO_R_TOGI */
 };
 
-static void NullFunction();
+static void HandleQuitSignal(int sig);
+static void HandleHideSignal(int sig);
+static void RefreshMonitors(void);
+static void UpdateHiddenState(void);
+static Bool ShouldBeHidden(void);
+static Bool CanSleepCompletelyWhileHidden(void);
+static void InitControlSocket(void);
+static void CloseControlSocket(void);
+static void ProcessControlEvents(struct pollfd *pfds, int baseIdx, int nclients);
 
 /*
- *      Scales the bitmap, returning a freshly malloc()'d copy which it is the
- *      caller's responsibility to free.
+ *      Nearest-neighbor integer scaling for 1-bit XBM bitmaps (LSB-first).
+ *      Returns a freshly calloc()'d copy which the caller must free().
  */
 
 char*
@@ -279,41 +334,33 @@ ScaleBitmap(char* inputBitmap)
 {
     int scaledBitmapWidth = BITMAP_WIDTH * ScaleFactor;
     int scaledBitmapHeight = BITMAP_HEIGHT * ScaleFactor;
-    int scaledBitmapSize = (scaledBitmapWidth / 8) * scaledBitmapHeight;
-    char* result = malloc(scaledBitmapSize);
+    int dstRowBytes = scaledBitmapWidth / 8;
+    int scaledBitmapSize = dstRowBytes * scaledBitmapHeight;
+    unsigned char* result = calloc((size_t)scaledBitmapSize, 1);
 
-    for (int i = 0; i < scaledBitmapSize; i++) {
-      result[i] = 0x00;
+    if (result == NULL) {
+        fprintf(stderr, "%s: Out of memory scaling bitmap.\n", ProgramName);
+        exit(1);
     }
 
     for (int srcY = 0; srcY < BITMAP_HEIGHT; srcY++) {
-      for (int srcX = 0; srcX < BITMAP_WIDTH; srcX++) {
-        int srcByteOffset = (srcX / 8) + (srcY * BITMAP_WIDTH / 8);
-        int srcBitOffset = (srcX % 8);
-        char bit = inputBitmap[srcByteOffset] >> srcBitOffset & 0x01;
-
-        if (bit != 0) {
-          for (int ySub = 0; ySub < ScaleFactor; ySub++) {
-            int dstY = srcY * ScaleFactor + ySub;
-
-            for (int xSub = 0; xSub < ScaleFactor; xSub += 8) {
-              int dstX = srcX * ScaleFactor + xSub;
-              int dstByteOffset = (dstX / 8) + (dstY * scaledBitmapWidth / 8);
-              int dstBitCount = ScaleFactor - xSub;
-              if (dstBitCount > 8) {
-                dstBitCount = 8;
-              }
-              int dstBitOffset = (dstX % 8);
-              char dstBitMask = ((1 << dstBitCount) - 1) << dstBitOffset;
-
-              result[dstByteOffset] |= dstBitMask;
+        for (int srcX = 0; srcX < BITMAP_WIDTH; srcX++) {
+            int srcByteOffset = (srcX / 8) + (srcY * (BITMAP_WIDTH / 8));
+            int srcBitOffset = srcX % 8;
+            if ((((unsigned char)inputBitmap[srcByteOffset]) >> srcBitOffset) & 0x01) {
+                for (int ySub = 0; ySub < ScaleFactor; ySub++) {
+                    int dstY = srcY * ScaleFactor + ySub;
+                    for (int xSub = 0; xSub < ScaleFactor; xSub++) {
+                        int dstX = srcX * ScaleFactor + xSub;
+                        int dstByteOffset = (dstX / 8) + (dstY * dstRowBytes);
+                        result[dstByteOffset] |= (unsigned char)(1u << (dstX % 8));
+                    }
+                }
             }
-          }
         }
-      }
     }
 
-    return result;
+    return (char*)result;
 }
 
 /*
@@ -474,8 +521,10 @@ GetResources()
   if (IntervalTime == 0) {
     IntervalTime = AnimalDefaultsDataTable[NekoMoyou].time;
   }
-  if (ScaleFactor == NOTDEFINED) {
+  if (ScaleFactor == NOTDEFINED || ScaleFactor < 1) {
     ScaleFactor = 1;
+  } else if (ScaleFactor > 16) {
+    ScaleFactor = 16;
   }
   if (NekoSpeed == (double)0) {
     NekoSpeed = (double)(AnimalDefaultsDataTable[NekoMoyou].speed)
@@ -484,8 +533,8 @@ GetResources()
   if (IdleSpace == 0) {
     IdleSpace = AnimalDefaultsDataTable[NekoMoyou].idle;
   }
-  XOffset = XOffset + AnimalDefaultsDataTable[NekoMoyou].off_x;
-  YOffset = YOffset + AnimalDefaultsDataTable[NekoMoyou].off_y;
+  XOffset = XOffset + AnimalDefaultsDataTable[NekoMoyou].off_x * ScaleFactor;
+  YOffset = YOffset + AnimalDefaultsDataTable[NekoMoyou].off_y * ScaleFactor;
   if (NoShape == NOTDEFINED) {
     NoShape = False;
   }
@@ -707,7 +756,9 @@ InitScreen(DisplayName)
                &BorderWidth, &theDepth);
 
   SetupColors();
-  MakeMouseCursor();
+  if (!NoCursor) {
+    MakeMouseCursor();
+  }
 
   if (ToWindow && theTarget == None) {
     if (TargetName != NULL) {
@@ -749,15 +800,15 @@ InitScreen(DisplayName)
   }
 
   theWindowAttributes.background_pixel = theBackgroundColor.pixel;
-  theWindowAttributes.cursor = theCursor;
   theWindowAttributes.override_redirect = True;
 
-  if (!ToWindow) XChangeWindowAttributes(theDisplay, theRoot, CWCursor,
-                                         &theWindowAttributes);
-
-  theWindowMask = CWBackPixel           |
-    CWCursor            |
-      CWOverrideRedirect;
+  theWindowMask = CWBackPixel | CWOverrideRedirect;
+  if (!NoCursor) {
+    theWindowAttributes.cursor = theCursor;
+    theWindowMask |= CWCursor;
+    if (!ToWindow) XChangeWindowAttributes(theDisplay, theRoot, CWCursor,
+                                           &theWindowAttributes);
+  }
 
   theWindow = XCreateWindow(theDisplay, theRoot, 0, 0,
                             BITMAP_WIDTH * ScaleFactor, BITMAP_HEIGHT * ScaleFactor,
@@ -768,6 +819,24 @@ InitScreen(DisplayName)
   XStoreName(theDisplay, theWindow, WindowName);
 
   InitBitmapAndGCs();
+
+#ifdef SHAPE
+  if (ClickThrough && !NoShape) {
+    XShapeCombineRectangles(theDisplay, theWindow, ShapeInput, 0, 0,
+                            NULL, 0, ShapeSet, Unsorted);
+  }
+#endif
+
+  AtomNetClientList = XInternAtom(theDisplay, "_NET_CLIENT_LIST", False);
+  AtomNetWmState = XInternAtom(theDisplay, "_NET_WM_STATE", False);
+  AtomNetWmStateFullscreen = XInternAtom(theDisplay, "_NET_WM_STATE_FULLSCREEN", False);
+
+  if (XRRQueryExtension(theDisplay, &RandrEventBase, &RandrErrorBase)) {
+    HasRandr = True;
+    XRRSelectInput(theDisplay, theRoot,
+                   RRScreenChangeNotifyMask | RROutputChangeNotifyMask);
+  }
+  RefreshMonitors();
 
   XSelectInput(theDisplay, theWindow, 
                ExposureMask|VisibilityChangeMask|KeyPressMask);
@@ -786,35 +855,507 @@ RestoreCursor()
   XSetWindowAttributes  theWindowAttributes;
   BitmapGCData *BitmapGCDataTablePtr;
 
-  theWindowAttributes.cursor = None;
-  XChangeWindowAttributes(theDisplay, theRoot, CWCursor,
-                          &theWindowAttributes);
-  for (BitmapGCDataTablePtr = BitmapGCDataTable;
-       BitmapGCDataTablePtr->GCCreatePtr != NULL;
-       BitmapGCDataTablePtr++) {
-    XFreePixmap(theDisplay,*(BitmapGCDataTablePtr->BitmapCreatePtr));
-    XFreePixmap(theDisplay,*(BitmapGCDataTablePtr->BitmapMasksPtr));
-    XFreeGC(theDisplay,*(BitmapGCDataTablePtr->GCCreatePtr));
-       }
-  XFreeCursor(theDisplay,theCursor);
-  XCloseDisplay(theDisplay);
+  CloseControlSocket();
+
+  if (theDisplay != NULL) {
+    if (!NoCursor) {
+      theWindowAttributes.cursor = None;
+      XChangeWindowAttributes(theDisplay, theRoot, CWCursor,
+                              &theWindowAttributes);
+    }
+    for (BitmapGCDataTablePtr = BitmapGCDataTable;
+         BitmapGCDataTablePtr->GCCreatePtr != NULL;
+         BitmapGCDataTablePtr++) {
+      if (*(BitmapGCDataTablePtr->BitmapCreatePtr))
+        XFreePixmap(theDisplay,*(BitmapGCDataTablePtr->BitmapCreatePtr));
+      if (*(BitmapGCDataTablePtr->BitmapMasksPtr))
+        XFreePixmap(theDisplay,*(BitmapGCDataTablePtr->BitmapMasksPtr));
+      if (*(BitmapGCDataTablePtr->GCCreatePtr))
+        XFreeGC(theDisplay,*(BitmapGCDataTablePtr->GCCreatePtr));
+    }
+    if (!NoCursor && theCursor) {
+      XFreeCursor(theDisplay,theCursor);
+    }
+    XCloseDisplay(theDisplay);
+    theDisplay = NULL;
+  }
   exit(0);
 }
 
 
+static long long
+MonotonicUsec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000LL + (long long)(ts.tv_nsec / 1000L);
+}
+
+static void
+HandleQuitSignal(int sig)
+{
+    (void)sig;
+    GotQuitSignal = 1;
+}
+
+static void
+HandleHideSignal(int sig)
+{
+    if (sig == SIGUSR1) {
+        PendingHideSignal = 1;
+    } else if (sig == SIGUSR2) {
+        PendingHideSignal = 2;
+    }
+}
+
+static void
+RefreshMonitors(void)
+{
+    Window tempRoot;
+    int rx, ry;
+    unsigned int border, depth;
+
+    if (XGetGeometry(theDisplay, theRoot, &tempRoot, &rx, &ry,
+                     &WindowWidth, &WindowHeight, &border, &depth)) {
+        /* Updated WindowWidth / WindowHeight */
+    }
+
+    NumMonitors = 0;
+    if (!HasRandr) {
+        return;
+    }
+
+    int nmon = 0;
+    XRRMonitorInfo *mons = XRRGetMonitors(theDisplay, theRoot, True, &nmon);
+    if (mons == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < nmon && NumMonitors < MAX_MONITORS; i++) {
+        char *atomName = XGetAtomName(theDisplay, mons[i].name);
+        if (atomName != NULL) {
+            snprintf(Monitors[NumMonitors].name,
+                     sizeof(Monitors[NumMonitors].name), "%s", atomName);
+            XFree(atomName);
+        } else {
+            snprintf(Monitors[NumMonitors].name,
+                     sizeof(Monitors[NumMonitors].name), "monitor-%d", i);
+        }
+        Monitors[NumMonitors].x = mons[i].x;
+        Monitors[NumMonitors].y = mons[i].y;
+        Monitors[NumMonitors].width = mons[i].width;
+        Monitors[NumMonitors].height = mons[i].height;
+        NumMonitors++;
+    }
+
+    XRRFreeMonitors(mons);
+}
+
+static Bool
+RectsIntersect(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
+{
+    return (ax < bx + bw) && (ax + aw > bx) && (ay < by + bh) && (ay + ah > by);
+}
+
+static Bool
+IsOutputFullscreen(const char *name)
+{
+    for (int i = 0; i < NumFullscreenOutputs; i++) {
+        if (strcmp(FullscreenOutputs[i], name) == 0) {
+            return True;
+        }
+    }
+    return False;
+}
+
+static Bool
+CheckEwmhFullscreen(void)
+{
+    if (AtomNetClientList == None || AtomNetWmState == None || AtomNetWmStateFullscreen == None) {
+        return False;
+    }
+
+    Atom actualType;
+    int actualFormat;
+    unsigned long nitems = 0, bytesAfter = 0;
+    unsigned char *data = NULL;
+
+    CheckingEwmh = True;
+    int status = XGetWindowProperty(theDisplay, theRoot, AtomNetClientList,
+                                    0, 4096, False, XA_WINDOW,
+                                    &actualType, &actualFormat, &nitems, &bytesAfter, &data);
+    if (status != Success || data == NULL) {
+        CheckingEwmh = False;
+        return False;
+    }
+
+    Window *windows = (Window *)data;
+    Bool found = False;
+    int catW = BITMAP_WIDTH * ScaleFactor;
+    int catH = BITMAP_HEIGHT * ScaleFactor;
+
+    for (unsigned long i = 0; i < nitems && !found; i++) {
+        Window w = windows[i];
+        if (w == theWindow || w == theRoot) {
+            continue;
+        }
+
+        Atom stType;
+        int stFmt;
+        unsigned long stCount = 0, stAfter = 0;
+        unsigned char *stData = NULL;
+
+        if (XGetWindowProperty(theDisplay, w, AtomNetWmState,
+                               0, 64, False, XA_ATOM,
+                               &stType, &stFmt, &stCount, &stAfter, &stData) != Success
+            || stData == NULL) {
+            continue;
+        }
+
+        Bool isFs = False;
+        Atom *atoms = (Atom *)stData;
+        for (unsigned long j = 0; j < stCount; j++) {
+            if (atoms[j] == AtomNetWmStateFullscreen) {
+                isFs = True;
+                break;
+            }
+        }
+        XFree(stData);
+
+        if (!isFs) {
+            continue;
+        }
+
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(theDisplay, w, &attr) || attr.map_state != IsViewable) {
+            continue;
+        }
+
+        if (HideAnyMonitor) {
+            found = True;
+            break;
+        }
+
+        int rx = 0, ry = 0;
+        Window child;
+        if (XTranslateCoordinates(theDisplay, w, theRoot, 0, 0, &rx, &ry, &child)) {
+            if (RectsIntersect(NekoX, NekoY, catW, catH, rx, ry, attr.width, attr.height)) {
+                found = True;
+            }
+        }
+    }
+
+    XFree(data);
+    CheckingEwmh = False;
+    return found;
+}
+
+static Bool
+ShouldBeHidden(void)
+{
+    if (ManualHidden) {
+        return True;
+    }
+    if (!HideOnFullscreen) {
+        return False;
+    }
+    if (ExternalFullscreenSource) {
+        if (NumFullscreenOutputs == 0) {
+            return False;
+        }
+        if (HideAnyMonitor || NumMonitors <= 1) {
+            return True;
+        }
+        int catW = BITMAP_WIDTH * ScaleFactor;
+        int catH = BITMAP_HEIGHT * ScaleFactor;
+        for (int i = 0; i < NumMonitors; i++) {
+            if (IsOutputFullscreen(Monitors[i].name)) {
+                if (RectsIntersect(NekoX, NekoY, catW, catH,
+                                   Monitors[i].x, Monitors[i].y,
+                                   Monitors[i].width, Monitors[i].height)) {
+                    return True;
+                }
+            }
+        }
+        return False;
+    }
+    return CheckEwmhFullscreen();
+}
+
+static Bool
+CanSleepCompletelyWhileHidden(void)
+{
+    if (!IsHidden) {
+        return False;
+    }
+    if (ManualHidden) {
+        return True;
+    }
+    if (!ExternalFullscreenSource) {
+        return False;
+    }
+    if (HideAnyMonitor || NumMonitors <= 1) {
+        return NumFullscreenOutputs > 0;
+    }
+    for (int i = 0; i < NumMonitors; i++) {
+        if (!IsOutputFullscreen(Monitors[i].name)) {
+            return False;
+        }
+    }
+    return True;
+}
+
+static Animation
+CurrentNekoAnimation(void)
+{
+    if (NekoState != NEKO_SLEEP) {
+        return AnimationPattern[NekoState][NekoTickCount & 0x1];
+    }
+    return AnimationPattern[NekoState][(NekoTickCount >> 2) & 0x1];
+}
+
+static void
+InitControlSocket(void)
+{
+    for (int i = 0; i < MAX_CONTROL_CLIENTS; i++) {
+        ControlClients[i].fd = -1;
+        ControlClients[i].len = 0;
+    }
+
+    if (ControlSocketPath == NULL || ControlSocketPath[0] == '\0') {
+        return;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        fprintf(stderr, "%s: Failed to create control socket: %s\n",
+                ProgramName, strerror(errno));
+        return;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(ControlSocketPath) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "%s: Control socket path too long.\n", ProgramName);
+        close(fd);
+        return;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ControlSocketPath);
+
+    unlink(ControlSocketPath);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "%s: Failed to bind control socket %s: %s\n",
+                ProgramName, ControlSocketPath, strerror(errno));
+        close(fd);
+        return;
+    }
+    chmod(ControlSocketPath, 0600);
+
+    if (listen(fd, 8) < 0) {
+        fprintf(stderr, "%s: Failed to listen on control socket: %s\n",
+                ProgramName, strerror(errno));
+        close(fd);
+        unlink(ControlSocketPath);
+        return;
+    }
+
+    ControlListenFd = fd;
+}
+
+static void
+CloseControlSocket(void)
+{
+    for (int i = 0; i < MAX_CONTROL_CLIENTS; i++) {
+        if (ControlClients[i].fd >= 0) {
+            close(ControlClients[i].fd);
+            ControlClients[i].fd = -1;
+            ControlClients[i].len = 0;
+        }
+    }
+    if (ControlListenFd >= 0) {
+        close(ControlListenFd);
+        ControlListenFd = -1;
+    }
+    if (ControlSocketPath != NULL && ControlSocketPath[0] != '\0') {
+        unlink(ControlSocketPath);
+    }
+}
+
+static void
+SendReply(int fd, const char *msg)
+{
+    size_t len = strlen(msg);
+    ssize_t unused = write(fd, msg, len);
+    (void)unused;
+}
+
+static void
+HandleControlCommand(int fd, char *line)
+{
+    /* Strip trailing CR/LF/spaces */
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t')) {
+        line[--n] = '\0';
+    }
+    while (*line == ' ' || *line == '\t') {
+        line++;
+    }
+    if (*line == '\0') {
+        return;
+    }
+
+    if (strcmp(line, "HIDE") == 0) {
+        ManualHidden = True;
+        UpdateHiddenState();
+        SendReply(fd, "OK\n");
+    } else if (strcmp(line, "SHOW") == 0) {
+        ManualHidden = False;
+        UpdateHiddenState();
+        SendReply(fd, "OK\n");
+    } else if (strcmp(line, "TOGGLE") == 0) {
+        ManualHidden = !ManualHidden;
+        UpdateHiddenState();
+        SendReply(fd, "OK\n");
+    } else if (strncmp(line, "AUTO_HIDE_ANY ", 14) == 0) {
+        HideAnyMonitor = atoi(line + 14) ? True : False;
+        UpdateHiddenState();
+        SendReply(fd, "OK\n");
+    } else if (strncmp(line, "AUTO_HIDE ", 10) == 0) {
+        HideOnFullscreen = atoi(line + 10) ? True : False;
+        UpdateHiddenState();
+        SendReply(fd, "OK\n");
+    } else if (strcmp(line, "FULLSCREEN_OUTPUTS") == 0 || strncmp(line, "FULLSCREEN_OUTPUTS ", 19) == 0) {
+        ExternalFullscreenSource = True;
+        NumFullscreenOutputs = 0;
+        if (strlen(line) > 19) {
+            char *p = line + 19;
+            while (*p != '\0' && NumFullscreenOutputs < MAX_FS_OUTPUTS) {
+                while (*p == ' ' || *p == '\t' || *p == ',') {
+                    p++;
+                }
+                if (*p == '\0') {
+                    break;
+                }
+                char *start = p;
+                while (*p != '\0' && *p != ' ' && *p != '\t' && *p != ',') {
+                    p++;
+                }
+                size_t tokLen = (size_t)(p - start);
+                if (tokLen >= sizeof(FullscreenOutputs[0])) {
+                    tokLen = sizeof(FullscreenOutputs[0]) - 1;
+                }
+                memcpy(FullscreenOutputs[NumFullscreenOutputs], start, tokLen);
+                FullscreenOutputs[NumFullscreenOutputs][tokLen] = '\0';
+                NumFullscreenOutputs++;
+            }
+        }
+        UpdateHiddenState();
+        SendReply(fd, "OK\n");
+    } else if (strcmp(line, "STATUS") == 0) {
+        char outList[512];
+        outList[0] = '\0';
+        for (int i = 0; i < NumFullscreenOutputs; i++) {
+            if (i > 0) {
+                strncat(outList, ",", sizeof(outList) - strlen(outList) - 1);
+            }
+            strncat(outList, FullscreenOutputs[i], sizeof(outList) - strlen(outList) - 1);
+        }
+        char reply[768];
+        snprintf(reply, sizeof(reply),
+                 "hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d pos=%d,%d monitors=%d fs_outputs=%s\n",
+                 IsHidden ? 1 : 0,
+                 ManualHidden ? 1 : 0,
+                 HideOnFullscreen ? 1 : 0,
+                 HideAnyMonitor ? 1 : 0,
+                 ScaleFactor,
+                 NekoX, NekoY,
+                 NumMonitors,
+                 outList);
+        SendReply(fd, reply);
+    } else if (strcmp(line, "QUIT") == 0) {
+        GotQuitSignal = 1;
+        SendReply(fd, "OK\n");
+    } else {
+        SendReply(fd, "ERR unknown command\n");
+    }
+}
+
+static void
+ProcessControlEvents(struct pollfd *pfds, int listenIdx, int clientStartIdx)
+{
+    if (listenIdx >= 0 && (pfds[listenIdx].revents & POLLIN)) {
+        for (;;) {
+            int cfd = accept(ControlListenFd, NULL, NULL);
+            if (cfd < 0) {
+                break;
+            }
+            int flags = fcntl(cfd, F_GETFL, 0);
+            if (flags >= 0) {
+                fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+            }
+            fcntl(cfd, F_SETFD, FD_CLOEXEC);
+            int placed = 0;
+            for (int i = 0; i < MAX_CONTROL_CLIENTS; i++) {
+                if (ControlClients[i].fd < 0) {
+                    ControlClients[i].fd = cfd;
+                    ControlClients[i].len = 0;
+                    placed = 1;
+                    break;
+                }
+            }
+            if (!placed) {
+                close(cfd);
+            }
+        }
+    }
+
+    int pIdx = clientStartIdx;
+    for (int i = 0; i < MAX_CONTROL_CLIENTS; i++) {
+        if (ControlClients[i].fd < 0) {
+            continue;
+        }
+        short rev = pfds[pIdx++].revents;
+        if (rev & (POLLIN | POLLHUP | POLLERR)) {
+            char tmp[256];
+            ssize_t r = read(ControlClients[i].fd, tmp, sizeof(tmp));
+            if (r <= 0) {
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    continue;
+                }
+                if (ControlClients[i].len > 0) {
+                    ControlClients[i].buf[ControlClients[i].len] = '\0';
+                    HandleControlCommand(ControlClients[i].fd, ControlClients[i].buf);
+                }
+                close(ControlClients[i].fd);
+                ControlClients[i].fd = -1;
+                ControlClients[i].len = 0;
+                continue;
+            }
+            for (ssize_t k = 0; k < r; k++) {
+                char c = tmp[k];
+                if (c == '\n') {
+                    ControlClients[i].buf[ControlClients[i].len] = '\0';
+                    HandleControlCommand(ControlClients[i].fd, ControlClients[i].buf);
+                    ControlClients[i].len = 0;
+                } else if (ControlClients[i].len + 1 < CONTROL_BUF_SIZE) {
+                    ControlClients[i].buf[ControlClients[i].len++] = c;
+                }
+            }
+        }
+    }
+}
+
 /*
  *      インターバル
- *
- *      　この関数を呼ぶと、ある一定の時間返ってこなくなる。猫
- *      の動作タイミング調整に利用すること。
  */
 
 void
 Interval()
 {
-    pause();
-    if (RaiseWindowDelay>0)
-      RaiseWindowDelay--;
+    if (RaiseWindowDelay > 0) {
+        RaiseWindowDelay--;
+    }
 }
 
 
@@ -866,8 +1407,15 @@ DrawNeko(x, y, DrawAnime)
     register GC         DrawGC = *(DrawAnime.TickGCPtr);
     register Pixmap     DrawMask = *(DrawAnime.TickMaskPtr);
 
+    if (IsHidden) {
+        NekoLastX = x;
+        NekoLastY = y;
+        NekoLastGC = DrawGC;
+        return;
+    }
+
     if ((x != NekoLastX) || (y != NekoLastY)
-                || (DrawGC != NekoLastGC)) {
+                || (DrawGC != NekoLastGC) || DontMapped) {
       XWindowChanges    theChanges;
 
       theChanges.x = x;
@@ -882,6 +1430,7 @@ DrawNeko(x, y, DrawAnime)
 #endif SHAPE
       if (DontMapped) {
         XMapWindow(theDisplay, theWindow);
+        XRaiseWindow(theDisplay, theWindow);
         DontMapped = 0;
       }
       XFillRectangle(theDisplay, theWindow, DrawGC,
@@ -899,6 +1448,23 @@ DrawNeko(x, y, DrawAnime)
 }
 
 
+static void
+UpdateHiddenState(void)
+{
+    Bool wantHidden = ShouldBeHidden();
+
+    if (wantHidden && !IsHidden) {
+        XUnmapWindow(theDisplay, theWindow);
+        XFlush(theDisplay);
+        IsHidden = True;
+        DontMapped = True;
+    } else if (!wantHidden && IsHidden) {
+        IsHidden = False;
+        DrawNeko(NekoX, NekoY, CurrentNekoAnimation());
+    }
+}
+
+
 /*
  *      猫再描画処理
  */
@@ -906,6 +1472,9 @@ DrawNeko(x, y, DrawAnime)
 void
 RedrawNeko()
 {
+  if (IsHidden || NekoLastGC == 0) {
+    return;
+  }
   XFillRectangle(theDisplay, theWindow, NekoLastGC,
                  0, 0,
                  BITMAP_WIDTH * ScaleFactor,
@@ -1167,14 +1736,9 @@ void
 NekoThinkDraw()
 {
     CalcDxDy();
+    UpdateHiddenState();
 
-    if (NekoState != NEKO_SLEEP) {
-        DrawNeko(NekoX, NekoY,
-                AnimationPattern[NekoState][NekoTickCount & 0x1]);
-    } else {
-        DrawNeko(NekoX, NekoY,
-                AnimationPattern[NekoState][(NekoTickCount >> 2) & 0x1]);
-    }
+    DrawNeko(NekoX, NekoY, CurrentNekoAnimation());
 
     TickCount();
 
@@ -1349,12 +1913,18 @@ ProcessEvent()
             }
             break;
         case VisibilityNotify:
-            if (RaiseWindowDelay==0) {
+            if (!IsHidden && RaiseWindowDelay==0) {
               XRaiseWindow(theDisplay,theWindow);
               RaiseWindowDelay=DEFAULT_RAISE_WAIT;
-            } 
+            }
+            break;
         default:
-            /* Unknown Event */
+            if (HasRandr && (theEvent.type == RandrEventBase + RRScreenChangeNotify
+                             || theEvent.type == RandrEventBase + RRNotify)) {
+                XRRUpdateConfiguration(&theEvent);
+                RefreshMonitors();
+                UpdateHiddenState();
+            }
             break;
         }
     }
@@ -1370,47 +1940,93 @@ ProcessEvent()
 void
 ProcessNeko()
 {
-  struct itimerval      Value;
-
   /* 猫の初期化 */
 
-  NekoX = (WindowWidth - BITMAP_WIDTH * ScaleFactor / 2) / 2;
-  NekoY = (WindowHeight - BITMAP_HEIGHT * ScaleFactor / 2) / 2;
+  NekoX = ((int)WindowWidth - BITMAP_WIDTH * ScaleFactor) / 2;
+  NekoY = ((int)WindowHeight - BITMAP_HEIGHT * ScaleFactor) / 2;
+  if (NekoX < 0) NekoX = 0;
+  if (NekoY < 0) NekoY = 0;
 
   NekoLastX = NekoX;
   NekoLastY = NekoY;
 
   SetNekoState(NEKO_STOP);
+  UpdateHiddenState();
 
-  /* タイマー設定 */
-
-  timerclear(&Value.it_interval);
-  timerclear(&Value.it_value);
-
-  Value.it_interval.tv_usec = IntervalTime;
-  Value.it_value.tv_usec = IntervalTime;
-
-  setitimer(ITIMER_REAL, &Value, 0);
+  long long tickUsec = IntervalTime > 1000L ? (long long)IntervalTime : 1000L;
+  long long nextTick = MonotonicUsec();
 
   /* メイン処理 */
 
-  do {
-    NekoThinkDraw();
-  } while (ProcessEvent());
-}
+  while (!GotQuitSignal) {
+    if (PendingHideSignal == 1) {
+      PendingHideSignal = 0;
+      ManualHidden = True;
+      UpdateHiddenState();
+    } else if (PendingHideSignal == 2) {
+      PendingHideSignal = 0;
+      ManualHidden = False;
+      UpdateHiddenState();
+    }
 
+    if (!ProcessEvent()) {
+      break;
+    }
 
-/*
- *      SIGALRM シグナル処理
- */
+    long long now = MonotonicUsec();
+    Bool sleepForever = CanSleepCompletelyWhileHidden();
 
-static void
-NullFunction()
-{
-  /* No Operation */
-#if defined(SYSV) || defined(SVR4)
-  signal(SIGALRM, NullFunction);
-#endif /* SYSV || SVR4 */
+    if (!sleepForever && now >= nextTick) {
+      NekoThinkDraw();
+      nextTick = now + tickUsec;
+      if (!ProcessEvent()) {
+        break;
+      }
+      sleepForever = CanSleepCompletelyWhileHidden();
+    }
+
+    struct pollfd pfds[2 + MAX_CONTROL_CLIENTS];
+    int nfds = 0;
+    int xIdx = nfds++;
+    pfds[xIdx].fd = ConnectionNumber(theDisplay);
+    pfds[xIdx].events = POLLIN;
+    pfds[xIdx].revents = 0;
+
+    int listenIdx = -1;
+    if (ControlListenFd >= 0) {
+      listenIdx = nfds++;
+      pfds[listenIdx].fd = ControlListenFd;
+      pfds[listenIdx].events = POLLIN;
+      pfds[listenIdx].revents = 0;
+    }
+
+    int clientStartIdx = nfds;
+    for (int i = 0; i < MAX_CONTROL_CLIENTS; i++) {
+      if (ControlClients[i].fd >= 0) {
+        pfds[nfds].fd = ControlClients[i].fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+      }
+    }
+
+    int timeoutMs = -1;
+    if (!sleepForever) {
+      long long waitUsec = nextTick - MonotonicUsec();
+      if (waitUsec < 1000LL) {
+        waitUsec = 1000LL;
+      }
+      timeoutMs = (int)((waitUsec + 999LL) / 1000LL);
+    }
+
+    int ret = poll(pfds, (nfds_t)nfds, timeoutMs);
+    if (ret > 0) {
+      ProcessControlEvents(pfds, listenIdx, clientStartIdx);
+      if (sleepForever && !CanSleepCompletelyWhileHidden()) {
+        nextTick = MonotonicUsec();
+      }
+    }
+  }
 }
 
 /*
@@ -1422,7 +2038,9 @@ NekoErrorHandler(dpy, err)
      Display            *dpy;
      XErrorEvent        *err;
 {
-  if (err->error_code==BadWindow && (ToWindow || ToFocus)) {
+  if ((err->error_code == BadWindow || err->error_code == BadDrawable)
+      && (ToWindow || ToFocus || CheckingEwmh)) {
+    return 0;
   }
   else {
     char msg[80];
@@ -1430,6 +2048,7 @@ NekoErrorHandler(dpy, err)
     fprintf(stderr, "%s: Error and exit.\n%s\n", ProgramName, msg);
     exit(1);
   }
+  return 0;
 }
 
 
@@ -1444,7 +2063,7 @@ char    *message[] = {
 "-fg <color>            : Foreground color",
 "-bg <color>            : Background color",
 "-speed <dots>",
-"-scale <scale>",
+"-scale <scale>         : Nearest-neighbor integer scale factor (1-16)",
 "-time <microseconds>",
 "-idle <dots>",
 "-name <name>           : set window name of neko.",
@@ -1452,6 +2071,13 @@ char    *message[] = {
 "-toname <name>         : Neko chases specified window.",
 "-tofocus               : Neko runs on top of focus window",
 "-rv                    : Reverse video. (effects monochrome display only)",
+"-noshape               : Disable XShape transparency mask.",
+"-clickthrough          : Let mouse clicks pass through neko window.",
+"-nocursor              : Do not override root window cursor.",
+"-hide-on-fullscreen    : Automatically hide when fullscreen window is present.",
+"-hide-any-monitor      : Hide when fullscreen is active on any monitor.",
+"-start-hidden          : Start hidden until shown via control socket/SIGUSR2.",
+"-control-socket <path> : Unix domain socket for live hide/show & fullscreen control.",
 "-position <geometry>   : adjust position relative to mouse pointer.",
 "-debug                 : puts you in synchronous mode.",
 "-patchlevel            : print out your current patchlevel.",
@@ -1493,7 +2119,9 @@ GetArguments(argc, argv, theDisplayName)
 
   for (ArgCounter = 0; ArgCounter < argc; ArgCounter++) {
 
-    if (strncmp(argv[ArgCounter], "-h", 2) == 0) {
+    if (strcmp(argv[ArgCounter], "-h") == 0
+        || strcmp(argv[ArgCounter], "-help") == 0
+        || strcmp(argv[ArgCounter], "--help") == 0) {
       Usage();
       exit(0);
     }
@@ -1586,6 +2214,30 @@ GetArguments(argc, argv, theDisplayName)
     else if (strcmp(argv[ArgCounter], "-noshape") == 0) {
       NoShape = True;
     }
+    else if (strcmp(argv[ArgCounter], "-clickthrough") == 0) {
+      ClickThrough = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-nocursor") == 0) {
+      NoCursor = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-hide-on-fullscreen") == 0) {
+      HideOnFullscreen = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-hide-any-monitor") == 0) {
+      HideAnyMonitor = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-start-hidden") == 0) {
+      ManualHidden = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-control-socket") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        ControlSocketPath = argv[ArgCounter];
+      } else {
+        fprintf(stderr, "%s: -control-socket option error.\n", ProgramName);
+        exit(1);
+      }
+    }
     else if (strcmp(argv[ArgCounter], "-position") == 0) {
       ArgCounter++;
       result=XParseGeometry(argv[ArgCounter],&XOffset,&YOffset,&foo,&bar);
@@ -1641,11 +2293,14 @@ main(argc, argv)
   XSetErrorHandler(NekoErrorHandler);
 
   InitScreen(theDisplayName);
+  InitControlSocket();
 
-  signal(SIGALRM, NullFunction);
-  signal(SIGINT, RestoreCursor);
-  signal(SIGTERM, RestoreCursor);
-  signal(SIGQUIT, RestoreCursor);
+  signal(SIGPIPE, SIG_IGN);
+  signal(SIGINT, HandleQuitSignal);
+  signal(SIGTERM, HandleQuitSignal);
+  signal(SIGQUIT, HandleQuitSignal);
+  signal(SIGUSR1, HandleHideSignal);
+  signal(SIGUSR2, HandleHideSignal);
 
   SinPiPer8Times3 = sin(PI_PER8 * (double)3);
   SinPiPer8 = sin(PI_PER8);
@@ -1653,4 +2308,5 @@ main(argc, argv)
   ProcessNeko();
 
   RestoreCursor();
+  return 0;
 }

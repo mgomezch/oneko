@@ -1,0 +1,154 @@
+"""Unit tests for Oneko's XBM renderer, config/CLI builder, and C bitmap scaler."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "gui"))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtGui import QGuiApplication
+
+_APP = QGuiApplication.instance() or QGuiApplication([])
+
+import oneko_gui
+import xbm
+
+
+def test_all_characters_and_poses_render() -> None:
+    for meta in xbm.CHARACTERS:
+        cid = str(meta["id"])
+        for _pose_label, frames in xbm.PREVIEW_POSES:
+            for frame in frames:
+                for scale in (1, 2, 3):
+                    img = xbm.render_sprite_image(
+                        character_id=cid,
+                        frame=frame,
+                        fg_color="#112233",
+                        bg_color="#ddeeff",
+                        scale=scale,
+                        assets_root=ROOT,
+                    )
+                    assert img.width() == 32 * scale
+                    assert img.height() == 32 * scale
+
+
+def test_build_oneko_args_defaults_and_overrides() -> None:
+    sock = Path("/run/user/1000/oneko.sock")
+    cfg = oneko_gui.sanitize_config({})
+    args = oneko_gui.build_oneko_args(cfg, sock)
+    assert "-neko" in args
+    assert "-scale" in args and args[args.index("-scale") + 1] == "2"
+    assert "-hide-on-fullscreen" in args
+    assert "-hide-any-monitor" not in args
+    assert "-clickthrough" in args
+    assert "-nocursor" in args
+    assert "-speed" not in args  # auto_speed is True
+
+    custom = oneko_gui.sanitize_config(
+        {
+            "character": "tora",
+            "scale": 5,
+            "fg": "#ff00aa",
+            "bg": "#001122",
+            "reverse_video": True,
+            "transparent_shape": False,
+            "auto_speed": False,
+            "speed": 42,
+            "interval_ms": 250,
+            "idle": 12,
+            "offset_x": -10,
+            "offset_y": 25,
+            "follow_mode": "focus",
+            "hide_on_fullscreen": True,
+            "fullscreen_scope": "any_monitor",
+            "clickthrough": False,
+            "nocursor": False,
+        }
+    )
+    args2 = oneko_gui.build_oneko_args(custom, sock, manual_hidden=True)
+    assert "-tora" in args2
+    assert args2[args2.index("-scale") + 1] == "5"
+    assert args2[args2.index("-speed") + 1] == "42"
+    assert args2[args2.index("-time") + 1] == "250000"
+    assert args2[args2.index("-idle") + 1] == "12"
+    assert args2[args2.index("-position") + 1] == "-10+25"
+    assert "-tofocus" in args2
+    assert "-rv" in args2
+    assert "-noshape" in args2
+    assert "-hide-any-monitor" in args2
+    assert "-start-hidden" in args2
+    assert "-clickthrough" not in args2
+    assert "-nocursor" not in args2
+
+
+def test_c_scale_bitmap_exact_nearest_neighbor() -> None:
+    """Compile and verify ScaleBitmap() from oneko.c across odd and even scale factors."""
+    oneko_c = (ROOT / "oneko.c").read_text(encoding="utf-8")
+    start = oneko_c.index("char*\nScaleBitmap(")
+    end = oneko_c.index("\n/*\n *      ビットマップデータ", start)
+    scale_fn = oneko_c[start:end]
+
+    harness = f"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BITMAP_WIDTH 32
+#define BITMAP_HEIGHT 32
+char *ProgramName = "test";
+int ScaleFactor = 1;
+
+{scale_fn}
+
+int main(void) {{
+    unsigned char src[BITMAP_HEIGHT * (BITMAP_WIDTH / 8)];
+    memset(src, 0, sizeof(src));
+    /* Set a checkerboard + diagonal + edge pattern across byte boundaries */
+    for (int y = 0; y < BITMAP_HEIGHT; y++) {{
+        for (int x = 0; x < BITMAP_WIDTH; x++) {{
+            if (((x + y) % 3 == 0) || (x == y) || (x == 31 && y == 0) || (x == 0 && y == 31)) {{
+                src[(x / 8) + y * 4] |= (unsigned char)(1u << (x % 8));
+            }}
+        }}
+    }}
+
+    int scales[] = {{1, 2, 3, 4, 5, 6, 7, 8}};
+    for (size_t si = 0; si < sizeof(scales)/sizeof(scales[0]); si++) {{
+        ScaleFactor = scales[si];
+        unsigned char *dst = (unsigned char *)ScaleBitmap((char *)src);
+        int dstRowBytes = (BITMAP_WIDTH * ScaleFactor) / 8;
+        for (int dy = 0; dy < BITMAP_HEIGHT * ScaleFactor; dy++) {{
+            for (int dx = 0; dx < BITMAP_WIDTH * ScaleFactor; dx++) {{
+                int sx = dx / ScaleFactor;
+                int sy = dy / ScaleFactor;
+                int expected = (src[(sx / 8) + sy * 4] >> (sx % 8)) & 1;
+                int actual = (dst[(dx / 8) + dy * dstRowBytes] >> (dx % 8)) & 1;
+                if (actual != expected) {{
+                    fprintf(stderr, "Mismatch at scale=%d (%d,%d): expected %d got %d\\n",
+                            ScaleFactor, dx, dy, expected, actual);
+                    free(dst);
+                    return 1;
+                }}
+            }}
+        }}
+        free(dst);
+    }}
+    printf("ScaleBitmap verified for scales 1..8\\n");
+    return 0;
+}}
+"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        c_file = Path(tmpdir) / "test_scale.c"
+        exe = Path(tmpdir) / "test_scale"
+        c_file.write_text(harness, encoding="utf-8")
+        cc = os.environ.get("CC", "cc")
+        subprocess.run([cc, "-O2", "-Wall", "-Werror", "-o", str(exe), str(c_file)], check=True)
+        out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+        assert "ScaleBitmap verified" in out.stdout

@@ -1,0 +1,1249 @@
+#!/usr/bin/env python3
+"""Oneko tray controller, KWin fullscreen bridge, and Qt6 configuration GUI."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import signal
+import socket
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from PyQt6.QtCore import (
+    QObject,
+    QProcess,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtDBus import (
+    QDBusConnection,
+    QDBusInterface,
+    QDBusMessage,
+)
+from PyQt6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QIcon,
+    QPainter,
+    QPixmap,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QSlider,
+    QSpinBox,
+    QSystemTrayIcon,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from xbm import (
+    CHARACTER_BY_ID,
+    CHARACTERS,
+    PREVIEW_POSES,
+    find_assets_root,
+    render_sprite_pixmap,
+)
+
+DBUS_SERVICE = "io.github.mgomezch.Oneko"
+DBUS_PATH = "/Oneko"
+DBUS_INTERFACE = "io.github.mgomezch.Oneko"
+KWIN_SCRIPT_PLUGIN_NAME = "oneko_fullscreen_watcher"
+
+COLOR_PRESETS = [
+    ("Classic", "#000000", "#ffffff"),
+    ("Tuxedo", "#18181b", "#f4f4f5"),
+    ("Calico", "#7c2d12", "#fdba74"),
+    ("Midnight", "#e2e8f0", "#1e293b"),
+    ("Sakura", "#9d174d", "#fce7f3"),
+    ("Terminal", "#14532d", "#4ade80"),
+]
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "character": "neko",
+    "scale": 2,
+    "fg": "#000000",
+    "bg": "#ffffff",
+    "reverse_video": False,
+    "transparent_shape": True,
+    "auto_speed": True,
+    "speed": 13,
+    "interval_ms": 125,
+    "idle": 6,
+    "offset_x": 0,
+    "offset_y": 0,
+    "follow_mode": "cursor",  # "cursor" | "focus" | "window_name"
+    "target_window_name": "",
+    "hide_on_fullscreen": True,
+    "fullscreen_scope": "same_monitor",  # "same_monitor" | "any_monitor"
+    "clickthrough": True,
+    "nocursor": True,
+}
+
+
+def config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "oneko" / "config.json"
+
+
+def runtime_socket_path() -> Path:
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_rt and Path(xdg_rt).is_dir():
+        return Path(xdg_rt) / "oneko.sock"
+    return Path(f"/tmp/oneko-{os.getuid()}.sock")
+
+
+def find_oneko_binary() -> str:
+    env_bin = os.environ.get("ONEKO_BIN")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    here = Path(__file__).resolve()
+    for candidate in (
+        here.parent.parent / "oneko",
+        here.parent.parent / "bin" / "oneko",
+        here.parent / "oneko",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return "oneko"
+
+
+def find_kwin_script() -> Optional[Path]:
+    env_script = os.environ.get("ONEKO_KWIN_SCRIPT")
+    if env_script and Path(env_script).is_file():
+        return Path(env_script)
+    here = Path(__file__).resolve()
+    for candidate in (
+        here.parent.parent / "kwin" / "oneko-fullscreen-watcher.js",
+        find_assets_root() / "kwin" / "oneko-fullscreen-watcher.js",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_config() -> Dict[str, Any]:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    path = config_path()
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except Exception as exc:
+            print(f"oneko-tray: failed to read {path}: {exc}", file=sys.stderr)
+    return sanitize_config(cfg)
+
+
+def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(DEFAULT_CONFIG)
+    out.update(cfg)
+    if out["character"] not in CHARACTER_BY_ID:
+        out["character"] = "neko"
+    out["scale"] = max(1, min(16, int(out["scale"])))
+    for key, fallback in (("fg", "#000000"), ("bg", "#ffffff")):
+        c = QColor(str(out[key]))
+        out[key] = c.name() if c.isValid() else fallback
+    out["reverse_video"] = bool(out["reverse_video"])
+    out["transparent_shape"] = bool(out["transparent_shape"])
+    out["auto_speed"] = bool(out["auto_speed"])
+    out["speed"] = max(1, min(200, int(out["speed"])))
+    out["interval_ms"] = max(20, min(2000, int(out["interval_ms"])))
+    out["idle"] = max(1, min(200, int(out["idle"])))
+    out["offset_x"] = max(-500, min(500, int(out["offset_x"])))
+    out["offset_y"] = max(-500, min(500, int(out["offset_y"])))
+    if out["follow_mode"] not in ("cursor", "focus", "window_name"):
+        out["follow_mode"] = "cursor"
+    out["target_window_name"] = str(out["target_window_name"]).strip()
+    out["hide_on_fullscreen"] = bool(out["hide_on_fullscreen"])
+    if out["fullscreen_scope"] not in ("same_monitor", "any_monitor"):
+        out["fullscreen_scope"] = "same_monitor"
+    out["clickthrough"] = bool(out["clickthrough"])
+    out["nocursor"] = bool(out["nocursor"])
+    return out
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def build_oneko_args(
+    cfg: Dict[str, Any],
+    sock_path: Path,
+    manual_hidden: bool = False,
+) -> List[str]:
+    args: List[str] = [
+        f"-{cfg['character']}",
+        "-scale",
+        str(cfg["scale"]),
+        "-fg",
+        str(cfg["fg"]),
+        "-bg",
+        str(cfg["bg"]),
+        "-time",
+        str(int(cfg["interval_ms"]) * 1000),
+        "-idle",
+        str(cfg["idle"]),
+        "-control-socket",
+        str(sock_path),
+    ]
+    if not cfg["auto_speed"]:
+        args.extend(["-speed", str(cfg["speed"])])
+    if cfg["reverse_video"]:
+        args.append("-rv")
+    if not cfg["transparent_shape"]:
+        args.append("-noshape")
+    if cfg["offset_x"] != 0 or cfg["offset_y"] != 0:
+        args.extend(["-position", f"{int(cfg['offset_x']):+d}{int(cfg['offset_y']):+d}"])
+    if cfg["follow_mode"] == "focus":
+        args.append("-tofocus")
+    elif cfg["follow_mode"] == "window_name" and cfg["target_window_name"]:
+        args.extend(["-toname", cfg["target_window_name"]])
+    if cfg["clickthrough"]:
+        args.append("-clickthrough")
+    if cfg["nocursor"]:
+        args.append("-nocursor")
+    if cfg["hide_on_fullscreen"]:
+        args.append("-hide-on-fullscreen")
+    if cfg["fullscreen_scope"] == "any_monitor":
+        args.append("-hide-any-monitor")
+    if manual_hidden:
+        args.append("-start-hidden")
+    return args
+
+
+class OnekoDBusObject(QObject):
+    """Dedicated QObject exposing Oneko's session D-Bus control methods."""
+
+    def __init__(self, controller: "OnekoController") -> None:
+        super().__init__(controller)
+        self._controller = controller
+
+    @pyqtSlot(str)
+    def SetFullscreenOutputs(self, outputs_csv: str) -> None:
+        outputs = [tok.strip() for tok in outputs_csv.split(",") if tok.strip()]
+        self._controller.set_fullscreen_outputs(outputs)
+
+    @pyqtSlot()
+    def OpenSettings(self) -> None:
+        self._controller.request_open_settings.emit()
+
+    @pyqtSlot()
+    def ToggleVisible(self) -> None:
+        self._controller.toggle_manual_hidden()
+
+    @pyqtSlot(result=str)
+    def GetStatus(self) -> str:
+        return self._controller.status_summary()
+
+
+class KWinFullscreenBridge(QObject):
+    """Loads the KWin 6 fullscreen watcher script and reloads it if KWin restarts."""
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._script_path = find_kwin_script()
+        self._loaded = False
+
+        bus = QDBusConnection.sessionBus()
+        bus.connect(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            self._on_name_owner_changed,
+        )
+
+    @pyqtSlot(str, str, str)
+    def _on_name_owner_changed(self, name: str, old_owner: str, new_owner: str) -> None:
+        if name == "org.kde.KWin" and new_owner:
+            QTimer.singleShot(500, self.load_script)
+
+    def load_script(self) -> bool:
+        if not self._script_path or not self._script_path.is_file():
+            return False
+        bus = QDBusConnection.sessionBus()
+        if not bus.isConnected():
+            return False
+
+        scripting = QDBusInterface(
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            bus,
+        )
+        if not scripting.isValid():
+            return False
+
+        scripting.call("unloadScript", KWIN_SCRIPT_PLUGIN_NAME)
+        reply = scripting.call("loadScript", str(self._script_path), KWIN_SCRIPT_PLUGIN_NAME)
+        if reply.type() == QDBusMessage.MessageType.ErrorMessage or not reply.arguments():
+            print(
+                f"oneko-tray: failed to load KWin script: {reply.errorMessage()}",
+                file=sys.stderr,
+            )
+            return False
+
+        script_id = reply.arguments()[0]
+        if isinstance(script_id, int) and script_id >= 0:
+            runner = QDBusInterface(
+                "org.kde.KWin",
+                f"/Scripting/Script{script_id}",
+                "org.kde.kwin.Script",
+                bus,
+            )
+            if runner.isValid():
+                runner.call("run")
+            else:
+                scripting.call("start")
+            self._loaded = True
+            return True
+        return False
+
+    def unload_script(self) -> None:
+        if not self._loaded:
+            return
+        bus = QDBusConnection.sessionBus()
+        if not bus.isConnected():
+            return
+        scripting = QDBusInterface(
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            bus,
+        )
+        if scripting.isValid():
+            scripting.call("unloadScript", KWIN_SCRIPT_PLUGIN_NAME)
+        self._loaded = False
+
+
+class OnekoController(QObject):
+    """Supervises the oneko C child process and coordinates live config/fullscreen state."""
+
+    state_changed = pyqtSignal()
+    request_open_settings = pyqtSignal()
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self.config: Dict[str, Any] = load_config()
+        self.socket_path: Path = runtime_socket_path()
+        self.manual_hidden: bool = False
+        self.fullscreen_outputs: List[str] = []
+        self.kwin_active: bool = False
+        self._stopping: bool = False
+        self._restarting: bool = False
+        self._sync_attempts: int = 0
+
+        self._proc = QProcess(self)
+        self._proc.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedChannels)
+        self._proc.finished.connect(self._on_process_finished)
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.timeout.connect(self._sync_state_to_child)
+
+        self._restart_timer = QTimer(self)
+        self._restart_timer.setSingleShot(True)
+        self._restart_timer.timeout.connect(self.start_child)
+
+        self._kwin = KWinFullscreenBridge(self)
+
+    def start(self) -> None:
+        self._stopping = False
+        self.start_child()
+        self.kwin_active = self._kwin.load_script()
+        self.state_changed.emit()
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._restart_timer.stop()
+        self._sync_timer.stop()
+        self._kwin.unload_script()
+        self._stop_child()
+
+    def start_child(self) -> None:
+        if self._stopping:
+            return
+        if self._proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        binary = find_oneko_binary()
+        args = build_oneko_args(self.config, self.socket_path, self.manual_hidden)
+        self._proc.start(binary, args)
+        self._sync_attempts = 0
+        self._sync_timer.start(100)
+        self.state_changed.emit()
+
+    def _stop_child(self) -> None:
+        if self._proc.state() == QProcess.ProcessState.NotRunning:
+            return
+        self._send_command("QUIT")
+        if not self._proc.waitForFinished(1500):
+            self._proc.terminate()
+            if not self._proc.waitForFinished(1500):
+                self._proc.kill()
+                self._proc.waitForFinished(500)
+
+    def restart_child(self) -> None:
+        self._restarting = True
+        self._stop_child()
+        self._restarting = False
+        self.start_child()
+
+    def _on_process_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        if not self._stopping and not self._restarting:
+            print(
+                f"oneko-tray: oneko exited unexpectedly (code={exit_code}), restarting...",
+                file=sys.stderr,
+            )
+            self._restart_timer.start(1000)
+        self.state_changed.emit()
+
+    def _send_command(self, cmd: str) -> Optional[str]:
+        if not self.socket_path.exists():
+            return None
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.4)
+                s.connect(str(self.socket_path))
+                s.sendall((cmd + "\n").encode("utf-8"))
+                return s.recv(1024).decode("utf-8", errors="ignore").strip()
+        except OSError:
+            return None
+
+    def _sync_state_to_child(self) -> None:
+        if self._stopping or self._proc.state() == QProcess.ProcessState.NotRunning:
+            return
+        if not self.socket_path.exists():
+            self._sync_attempts += 1
+            if self._sync_attempts < 25:
+                self._sync_timer.start(80)
+            return
+
+        self._send_command(f"AUTO_HIDE {1 if self.config['hide_on_fullscreen'] else 0}")
+        self._send_command(
+            f"AUTO_HIDE_ANY {1 if self.config['fullscreen_scope'] == 'any_monitor' else 0}"
+        )
+        if self.kwin_active or self.fullscreen_outputs:
+            joined = " ".join(self.fullscreen_outputs)
+            cmd = f"FULLSCREEN_OUTPUTS {joined}".rstrip()
+            self._send_command(cmd)
+        self._send_command("HIDE" if self.manual_hidden else "SHOW")
+        self.state_changed.emit()
+
+    def set_fullscreen_outputs(self, outputs: List[str]) -> None:
+        self.kwin_active = True
+        self.fullscreen_outputs = outputs
+        joined = " ".join(outputs)
+        cmd = f"FULLSCREEN_OUTPUTS {joined}".rstrip()
+        if self._send_command(cmd) is None:
+            self._sync_attempts = 0
+            self._sync_timer.start(100)
+        self.state_changed.emit()
+
+    def set_manual_hidden(self, hidden: bool) -> None:
+        self.manual_hidden = bool(hidden)
+        self._send_command("HIDE" if self.manual_hidden else "SHOW")
+        self.state_changed.emit()
+
+    def toggle_manual_hidden(self) -> None:
+        self.set_manual_hidden(not self.manual_hidden)
+
+    def apply_config(self, new_cfg: Dict[str, Any]) -> None:
+        clean = sanitize_config(new_cfg)
+        old = self.config
+        self.config = clean
+        save_config(clean)
+
+        live_only_keys = {"hide_on_fullscreen", "fullscreen_scope"}
+        changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
+
+        if not changed_keys:
+            return
+        if changed_keys.issubset(live_only_keys) and self._proc.state() != QProcess.ProcessState.NotRunning:
+            self._send_command(f"AUTO_HIDE {1 if clean['hide_on_fullscreen'] else 0}")
+            self._send_command(
+                f"AUTO_HIDE_ANY {1 if clean['fullscreen_scope'] == 'any_monitor' else 0}"
+            )
+            self.state_changed.emit()
+        else:
+            self.restart_child()
+
+    def status_summary(self) -> str:
+        if self._proc.state() == QProcess.ProcessState.NotRunning:
+            return "Stopped"
+        if self.manual_hidden:
+            return "Paused (hidden)"
+        if self.config["hide_on_fullscreen"] and self.fullscreen_outputs:
+            outs = ", ".join(self.fullscreen_outputs)
+            if self.config["fullscreen_scope"] == "any_monitor":
+                return f"Hidden (fullscreen on {outs})"
+            return f"Fullscreen active on {outs}"
+        char_name = CHARACTER_BY_ID.get(self.config["character"], CHARACTERS[0])["label"]
+        return f"Running • {char_name} • {self.config['scale']}×"
+
+
+class SpritePreviewWidget(QFrame):
+    """Animated pixel-art preview widget with subtle checkerboard backdrop."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setFrameShadow(QFrame.Shadow.Sunken)
+        self.setMinimumSize(180, 150)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to cycle preview animation pose")
+
+        self._cfg: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+        self._pose_index: int = 0
+        self._frame_index: int = 0
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._advance_frame)
+        self._timer.start(220)
+
+    def set_preview_config(self, cfg: Dict[str, Any]) -> None:
+        self._cfg = copy.deepcopy(cfg)
+        interval = max(80, min(600, int(cfg.get("interval_ms", 125))))
+        self._timer.setInterval(interval)
+        self.update()
+
+    def current_pose_label(self) -> str:
+        return PREVIEW_POSES[self._pose_index][0]
+
+    def next_pose(self) -> None:
+        self._pose_index = (self._pose_index + 1) % len(PREVIEW_POSES)
+        self._frame_index = 0
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        self.next_pose()
+        super().mousePressEvent(event)
+
+    def _advance_frame(self) -> None:
+        frames = PREVIEW_POSES[self._pose_index][1]
+        self._frame_index = (self._frame_index + 1) % len(frames)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        rect = self.contentsRect()
+
+        # Subtle checkerboard background so both dark and light sprites stay crisp
+        tile = 12
+        c1 = QColor(128, 128, 128, 35)
+        c2 = QColor(128, 128, 128, 65)
+        for y in range(rect.top(), rect.bottom() + 1, tile):
+            for x in range(rect.left(), rect.right() + 1, tile):
+                is_alt = (((x - rect.left()) // tile) + ((y - rect.top()) // tile)) % 2 == 0
+                painter.fillRect(x, y, tile, tile, QBrush(c1 if is_alt else c2))
+
+        frames = PREVIEW_POSES[self._pose_index][1]
+        frame_name = frames[self._frame_index % len(frames)]
+        requested_scale = int(self._cfg.get("scale", 2))
+        max_fit_scale = max(1, min(rect.width() // 32, rect.height() // 32))
+        draw_scale = min(requested_scale, max_fit_scale)
+
+        pix = render_sprite_pixmap(
+            character_id=str(self._cfg.get("character", "neko")),
+            frame=frame_name,
+            fg_color=str(self._cfg.get("fg", "#000000")),
+            bg_color=str(self._cfg.get("bg", "#ffffff")),
+            scale=draw_scale,
+            transparent_shape=bool(self._cfg.get("transparent_shape", True)),
+            reverse_video=bool(self._cfg.get("reverse_video", False)),
+        )
+        px = rect.left() + (rect.width() - pix.width()) // 2
+        py = rect.top() + (rect.height() - pix.height()) // 2
+        painter.drawPixmap(px, py, pix)
+
+        if draw_scale < requested_scale:
+            painter.setPen(self.palette().text().color())
+            painter.drawText(
+                rect.adjusted(6, 4, -6, -4),
+                Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight,
+                f"preview capped at {draw_scale}× (live: {requested_scale}×)",
+            )
+
+
+class ColorPickerRow(QWidget):
+    """Color swatch button paired with a hex/X11 color line edit."""
+
+    color_changed = pyqtSignal(str)
+
+    def __init__(self, initial: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._color = initial
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        self._swatch = QPushButton()
+        self._swatch.setFixedSize(36, 26)
+        self._swatch.clicked.connect(self._open_dialog)
+
+        self._edit = QLineEdit(initial)
+        self._edit.setMaxLength(32)
+        self._edit.textChanged.connect(self._on_text_changed)
+
+        layout.addWidget(self._swatch)
+        layout.addWidget(self._edit, 1)
+        self._update_swatch()
+
+    def color(self) -> str:
+        return self._color
+
+    def set_color(self, value: str) -> None:
+        c = QColor(value)
+        if not c.isValid():
+            return
+        self._color = c.name()
+        if self._edit.text() != self._color:
+            self._edit.blockSignals(True)
+            self._edit.setText(self._color)
+            self._edit.blockSignals(False)
+        self._update_swatch()
+
+    def _update_swatch(self) -> None:
+        self._swatch.setStyleSheet(
+            f"background-color: {self._color}; border: 1px solid palette(mid); border-radius: 3px;"
+        )
+
+    def _on_text_changed(self, text: str) -> None:
+        c = QColor(text.strip())
+        if c.isValid():
+            self._color = c.name()
+            self._update_swatch()
+            self.color_changed.emit(self._color)
+
+    def _open_dialog(self) -> None:
+        chosen = QColorDialog.getColor(QColor(self._color), self, "Select color")
+        if chosen.isValid():
+            self.set_color(chosen.name())
+            self.color_changed.emit(self._color)
+
+
+class SettingsDialog(QDialog):
+    """Qt6 configuration window for Oneko."""
+
+    def __init__(self, controller: OnekoController, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._controller = controller
+        self.setWindowTitle("Oneko settings")
+        self.setMinimumWidth(520)
+
+        self._build_ui()
+        self.load_from_config(controller.config)
+        controller.state_changed.connect(self._refresh_status)
+        self._refresh_status()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        # Preview header
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(12)
+
+        self._preview = SpritePreviewWidget()
+        preview_row.addWidget(self._preview, 1)
+
+        preview_side = QVBoxLayout()
+        self._preview_title = QLabel()
+        self._preview_title.setStyleSheet("font-weight: 600; font-size: 14px;")
+        self._preview_dims = QLabel()
+        self._preview_pose = QLabel()
+        self._cycle_pose_btn = QPushButton("Next pose")
+        self._cycle_pose_btn.clicked.connect(self._on_next_pose)
+
+        preview_side.addWidget(self._preview_title)
+        preview_side.addWidget(self._preview_dims)
+        preview_side.addWidget(self._preview_pose)
+        preview_side.addStretch(1)
+        preview_side.addWidget(self._cycle_pose_btn)
+        preview_row.addLayout(preview_side)
+
+        root.addLayout(preview_row)
+
+        # Tabs
+        tabs = QTabWidget()
+        tabs.addTab(self._build_appearance_tab(), "Appearance")
+        tabs.addTab(self._build_behavior_tab(), "Behavior")
+        tabs.addTab(self._build_fullscreen_tab(), "Window && fullscreen")
+        root.addWidget(tabs)
+
+        # Status + actions
+        self._status_label = QLabel()
+        self._status_label.setStyleSheet("color: palette(placeholderText);")
+        root.addWidget(self._status_label)
+
+        btn_row = QHBoxLayout()
+        reset_btn = QPushButton("Reset defaults")
+        reset_btn.clicked.connect(self._on_reset_defaults)
+
+        apply_btn = QPushButton("Apply")
+        apply_btn.clicked.connect(self._on_apply)
+
+        ok_btn = QPushButton("OK")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self._on_ok)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.close)
+
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(apply_btn)
+        btn_row.addWidget(ok_btn)
+        btn_row.addWidget(close_btn)
+        root.addLayout(btn_row)
+
+    def _build_appearance_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        # Character picker with live sprite icons
+        self._char_combo = QComboBox()
+        for meta in CHARACTERS:
+            icon_pix = render_sprite_pixmap(
+                str(meta["id"]), "mati2", "#000000", "#ffffff", scale=1
+            )
+            self._char_combo.addItem(QIcon(icon_pix), str(meta["label"]), str(meta["id"]))
+        self._char_combo.currentIndexChanged.connect(self._on_character_changed)
+        form.addRow("Character:", self._char_combo)
+
+        # Nearest-neighbor scale slider + spinbox
+        scale_widget = QWidget()
+        scale_layout = QHBoxLayout(scale_widget)
+        scale_layout.setContentsMargins(0, 0, 0, 0)
+        self._scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self._scale_slider.setRange(1, 8)
+        self._scale_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self._scale_slider.setTickInterval(1)
+        self._scale_spin = QSpinBox()
+        self._scale_spin.setRange(1, 16)
+        self._scale_spin.setSuffix("×")
+        self._scale_slider.valueChanged.connect(self._scale_spin.setValue)
+        self._scale_spin.valueChanged.connect(self._on_scale_spin_changed)
+        scale_layout.addWidget(self._scale_slider, 1)
+        scale_layout.addWidget(self._scale_spin)
+        form.addRow("Pixel scale:", scale_widget)
+
+        # Colors
+        self._fg_picker = ColorPickerRow("#000000")
+        self._bg_picker = ColorPickerRow("#ffffff")
+        self._fg_picker.color_changed.connect(self._sync_preview)
+        self._bg_picker.color_changed.connect(self._sync_preview)
+
+        swap_btn = QPushButton("Swap colors")
+        swap_btn.clicked.connect(self._on_swap_colors)
+
+        form.addRow("Foreground:", self._fg_picker)
+        form.addRow("Background:", self._bg_picker)
+        form.addRow("", swap_btn)
+
+        # Quick presets
+        presets_box = QWidget()
+        presets_grid = QGridLayout(presets_box)
+        presets_grid.setContentsMargins(0, 0, 0, 0)
+        presets_grid.setSpacing(6)
+        for idx, (label, fg, bg) in enumerate(COLOR_PRESETS):
+            btn = QPushButton(label)
+            btn.setToolTip(f"Foreground {fg}, background {bg}")
+            btn.clicked.connect(lambda _checked=False, f=fg, b=bg: self._apply_preset(f, b))
+            presets_grid.addWidget(btn, idx // 3, idx % 3)
+        form.addRow("Color presets:", presets_box)
+
+        self._transparent_check = QCheckBox("Transparent silhouette (XShape mask)")
+        self._transparent_check.toggled.connect(self._sync_preview)
+        self._reverse_check = QCheckBox("Reverse foreground and background (-rv)")
+        self._reverse_check.toggled.connect(self._sync_preview)
+
+        form.addRow("", self._transparent_check)
+        form.addRow("", self._reverse_check)
+
+        layout.addLayout(form)
+        layout.addStretch(1)
+        return page
+
+    def _build_behavior_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        # Speed
+        speed_row = QWidget()
+        speed_layout = QHBoxLayout(speed_row)
+        speed_layout.setContentsMargins(0, 0, 0, 0)
+        self._auto_speed_check = QCheckBox("Auto (scales with size)")
+        self._speed_spin = QSpinBox()
+        self._speed_spin.setRange(1, 200)
+        self._speed_spin.setSuffix(" px/step")
+        self._auto_speed_check.toggled.connect(
+            lambda checked: self._speed_spin.setEnabled(not checked)
+        )
+        speed_layout.addWidget(self._auto_speed_check)
+        speed_layout.addWidget(self._speed_spin)
+        form.addRow("Speed:", speed_row)
+
+        # Interval
+        self._interval_spin = QSpinBox()
+        self._interval_spin.setRange(20, 2000)
+        self._interval_spin.setSingleStep(5)
+        self._interval_spin.setSuffix(" ms")
+        self._interval_spin.valueChanged.connect(self._sync_preview)
+        form.addRow("Frame interval:", self._interval_spin)
+
+        # Idle distance
+        self._idle_spin = QSpinBox()
+        self._idle_spin.setRange(1, 200)
+        self._idle_spin.setSuffix(" px")
+        form.addRow("Wake threshold:", self._idle_spin)
+
+        # Offset from cursor
+        offset_row = QWidget()
+        offset_layout = QHBoxLayout(offset_row)
+        offset_layout.setContentsMargins(0, 0, 0, 0)
+        self._offset_x_spin = QSpinBox()
+        self._offset_x_spin.setRange(-500, 500)
+        self._offset_x_spin.setPrefix("X ")
+        self._offset_x_spin.setSuffix(" px")
+        self._offset_y_spin = QSpinBox()
+        self._offset_y_spin.setRange(-500, 500)
+        self._offset_y_spin.setPrefix("Y ")
+        self._offset_y_spin.setSuffix(" px")
+        offset_layout.addWidget(self._offset_x_spin)
+        offset_layout.addWidget(self._offset_y_spin)
+        form.addRow("Cursor offset:", offset_row)
+
+        # Follow mode
+        self._follow_combo = QComboBox()
+        self._follow_combo.addItem("Follow mouse cursor", "cursor")
+        self._follow_combo.addItem("Run on top of focused window (-tofocus)", "focus")
+        self._follow_combo.addItem("Chase window by title (-toname)", "window_name")
+        self._follow_combo.currentIndexChanged.connect(self._update_follow_fields)
+        form.addRow("Target mode:", self._follow_combo)
+
+        self._target_name_edit = QLineEdit()
+        self._target_name_edit.setPlaceholderText("Exact X11 window title")
+        form.addRow("Target window title:", self._target_name_edit)
+
+        layout.addLayout(form)
+        layout.addStretch(1)
+        return page
+
+    def _build_fullscreen_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+
+        fs_group = QGroupBox("Fullscreen auto-hide")
+        fs_layout = QVBoxLayout(fs_group)
+
+        self._hide_fs_check = QCheckBox("Automatically hide when a fullscreen application is present")
+        fs_layout.addWidget(self._hide_fs_check)
+
+        self._scope_same_radio = QRadioButton(
+            "Only hide when fullscreen is on the same monitor as the cat"
+        )
+        self._scope_any_radio = QRadioButton(
+            "Hide whenever any monitor has a fullscreen application"
+        )
+        self._scope_group = QButtonGroup(self)
+        self._scope_group.addButton(self._scope_same_radio)
+        self._scope_group.addButton(self._scope_any_radio)
+
+        scope_indent = QVBoxLayout()
+        scope_indent.setContentsMargins(20, 4, 0, 0)
+        scope_indent.addWidget(self._scope_same_radio)
+        scope_indent.addWidget(self._scope_any_radio)
+        fs_layout.addLayout(scope_indent)
+
+        self._hide_fs_check.toggled.connect(self._scope_same_radio.setEnabled)
+        self._hide_fs_check.toggled.connect(self._scope_any_radio.setEnabled)
+
+        layout.addWidget(fs_group)
+
+        win_group = QGroupBox("Pointer && window behavior")
+        win_layout = QVBoxLayout(win_group)
+
+        self._clickthrough_check = QCheckBox("Click-through (let mouse clicks pass through the cat)")
+        self._nocursor_check = QCheckBox("Keep normal desktop cursor (do not set mouse/bone cursor)")
+        win_layout.addWidget(self._clickthrough_check)
+        win_layout.addWidget(self._nocursor_check)
+
+        layout.addWidget(win_group)
+        layout.addStretch(1)
+        return page
+
+    def _on_scale_spin_changed(self, value: int) -> None:
+        if 1 <= value <= 8 and self._scale_slider.value() != value:
+            self._scale_slider.blockSignals(True)
+            self._scale_slider.setValue(value)
+            self._scale_slider.blockSignals(False)
+        self._sync_preview()
+
+    def _on_character_changed(self) -> None:
+        char_id = self._char_combo.currentData()
+        meta = CHARACTER_BY_ID.get(str(char_id), CHARACTERS[0])
+        if self._auto_speed_check.isChecked():
+            self._speed_spin.setValue(int(meta["default_speed"]))
+        self._sync_preview()
+
+    def _on_swap_colors(self) -> None:
+        fg = self._fg_picker.color()
+        bg = self._bg_picker.color()
+        self._fg_picker.set_color(bg)
+        self._bg_picker.set_color(fg)
+        self._sync_preview()
+
+    def _apply_preset(self, fg: str, bg: str) -> None:
+        self._fg_picker.set_color(fg)
+        self._bg_picker.set_color(bg)
+        self._sync_preview()
+
+    def _on_next_pose(self) -> None:
+        self._preview.next_pose()
+        self._preview_pose.setText(f"Pose: {self._preview.current_pose_label()}")
+
+    def _update_follow_fields(self) -> None:
+        is_named = self._follow_combo.currentData() == "window_name"
+        self._target_name_edit.setEnabled(is_named)
+
+    def load_from_config(self, cfg: Dict[str, Any]) -> None:
+        idx = self._char_combo.findData(cfg["character"])
+        self._char_combo.setCurrentIndex(max(0, idx))
+        self._scale_spin.setValue(int(cfg["scale"]))
+        self._scale_slider.setValue(min(8, max(1, int(cfg["scale"]))))
+        self._fg_picker.set_color(str(cfg["fg"]))
+        self._bg_picker.set_color(str(cfg["bg"]))
+        self._transparent_check.setChecked(bool(cfg["transparent_shape"]))
+        self._reverse_check.setChecked(bool(cfg["reverse_video"]))
+
+        self._auto_speed_check.setChecked(bool(cfg["auto_speed"]))
+        self._speed_spin.setValue(int(cfg["speed"]))
+        self._speed_spin.setEnabled(not bool(cfg["auto_speed"]))
+        self._interval_spin.setValue(int(cfg["interval_ms"]))
+        self._idle_spin.setValue(int(cfg["idle"]))
+        self._offset_x_spin.setValue(int(cfg["offset_x"]))
+        self._offset_y_spin.setValue(int(cfg["offset_y"]))
+
+        fidx = self._follow_combo.findData(cfg["follow_mode"])
+        self._follow_combo.setCurrentIndex(max(0, fidx))
+        self._target_name_edit.setText(str(cfg["target_window_name"]))
+        self._update_follow_fields()
+
+        self._hide_fs_check.setChecked(bool(cfg["hide_on_fullscreen"]))
+        if cfg["fullscreen_scope"] == "any_monitor":
+            self._scope_any_radio.setChecked(True)
+        else:
+            self._scope_same_radio.setChecked(True)
+        self._scope_same_radio.setEnabled(bool(cfg["hide_on_fullscreen"]))
+        self._scope_any_radio.setEnabled(bool(cfg["hide_on_fullscreen"]))
+
+        self._clickthrough_check.setChecked(bool(cfg["clickthrough"]))
+        self._nocursor_check.setChecked(bool(cfg["nocursor"]))
+        self._sync_preview()
+
+    def collect_config(self) -> Dict[str, Any]:
+        return sanitize_config(
+            {
+                "character": self._char_combo.currentData(),
+                "scale": self._scale_spin.value(),
+                "fg": self._fg_picker.color(),
+                "bg": self._bg_picker.color(),
+                "transparent_shape": self._transparent_check.isChecked(),
+                "reverse_video": self._reverse_check.isChecked(),
+                "auto_speed": self._auto_speed_check.isChecked(),
+                "speed": self._speed_spin.value(),
+                "interval_ms": self._interval_spin.value(),
+                "idle": self._idle_spin.value(),
+                "offset_x": self._offset_x_spin.value(),
+                "offset_y": self._offset_y_spin.value(),
+                "follow_mode": self._follow_combo.currentData(),
+                "target_window_name": self._target_name_edit.text().strip(),
+                "hide_on_fullscreen": self._hide_fs_check.isChecked(),
+                "fullscreen_scope": (
+                    "any_monitor" if self._scope_any_radio.isChecked() else "same_monitor"
+                ),
+                "clickthrough": self._clickthrough_check.isChecked(),
+                "nocursor": self._nocursor_check.isChecked(),
+            }
+        )
+
+    def _sync_preview(self) -> None:
+        cfg = self.collect_config()
+        meta = CHARACTER_BY_ID.get(cfg["character"], CHARACTERS[0])
+        px = 32 * cfg["scale"]
+        self._preview_title.setText(str(meta["label"]))
+        self._preview_dims.setText(f"Sprite size: {px} × {px} px ({cfg['scale']}× nearest-neighbor)")
+        self._preview_pose.setText(f"Pose: {self._preview.current_pose_label()}")
+        self._preview.set_preview_config(cfg)
+
+    def _refresh_status(self) -> None:
+        kwin_note = "KWin Wayland watcher active" if self._controller.kwin_active else "X11 EWMH fallback"
+        self._status_label.setText(f"Status: {self._controller.status_summary()}  •  {kwin_note}")
+
+    def _on_reset_defaults(self) -> None:
+        self.load_from_config(DEFAULT_CONFIG)
+
+    def _on_apply(self) -> None:
+        cfg = self.collect_config()
+        if cfg["follow_mode"] == "window_name" and not cfg["target_window_name"]:
+            QMessageBox.warning(
+                self,
+                "Target window required",
+                "Enter an X11 window title or choose another follow mode.",
+            )
+            return
+        self._controller.apply_config(cfg)
+
+    def _on_ok(self) -> None:
+        self._on_apply()
+        self.close()
+
+
+class OnekoTrayApp(QObject):
+    """Owns the system tray icon, context menu, and settings window."""
+
+    def __init__(self, app: QApplication, controller: OnekoController) -> None:
+        super().__init__(app)
+        self._app = app
+        self._controller = controller
+        self._dialog: Optional[SettingsDialog] = None
+
+        self._tray = QSystemTrayIcon(self)
+        self._menu = QMenu()
+
+        self._show_action = QAction("Show cat", self._menu)
+        self._show_action.setCheckable(True)
+        self._show_action.triggered.connect(
+            lambda checked: self._controller.set_manual_hidden(not checked)
+        )
+        self._menu.addAction(self._show_action)
+
+        self._hide_fs_action = QAction("Hide on fullscreen", self._menu)
+        self._hide_fs_action.setCheckable(True)
+        self._hide_fs_action.triggered.connect(self._on_toggle_hide_fs)
+        self._menu.addAction(self._hide_fs_action)
+
+        self._menu.addSeparator()
+
+        # Quick character submenu
+        char_menu = self._menu.addMenu("Character")
+        self._char_group = QActionGroup(char_menu)
+        self._char_actions: Dict[str, QAction] = {}
+        for meta in CHARACTERS:
+            cid = str(meta["id"])
+            act = QAction(str(meta["label"]), char_menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _c=False, c=cid: self._quick_set("character", c))
+            self._char_group.addAction(act)
+            char_menu.addAction(act)
+            self._char_actions[cid] = act
+
+        # Quick scale submenu
+        scale_menu = self._menu.addMenu("Scale")
+        self._scale_group = QActionGroup(scale_menu)
+        self._scale_actions: Dict[int, QAction] = {}
+        for factor in range(1, 9):
+            act = QAction(f"{factor}× ({32 * factor} px)", scale_menu)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _c=False, s=factor: self._quick_set("scale", s))
+            self._scale_group.addAction(act)
+            scale_menu.addAction(act)
+            self._scale_actions[factor] = act
+
+        self._menu.addSeparator()
+
+        settings_action = QAction("Settings…", self._menu)
+        settings_action.triggered.connect(self.open_settings)
+        self._menu.addAction(settings_action)
+
+        quit_action = QAction("Quit", self._menu)
+        quit_action.triggered.connect(self._app.quit)
+        self._menu.addAction(quit_action)
+
+        self._tray.setContextMenu(self._menu)
+        self._tray.activated.connect(self._on_tray_activated)
+
+        self._controller.state_changed.connect(self._refresh_tray)
+        self._controller.request_open_settings.connect(self.open_settings)
+
+        self._refresh_tray()
+        self._tray.show()
+
+    def _quick_set(self, key: str, value: Any) -> None:
+        updated = copy.deepcopy(self._controller.config)
+        updated[key] = value
+        self._controller.apply_config(updated)
+        if self._dialog is not None and self._dialog.isVisible():
+            self._dialog.load_from_config(self._controller.config)
+
+    def _on_toggle_hide_fs(self, checked: bool) -> None:
+        self._quick_set("hide_on_fullscreen", bool(checked))
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.open_settings()
+        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+            self._controller.toggle_manual_hidden()
+
+    def _refresh_tray(self) -> None:
+        cfg = self._controller.config
+        frame = "sleep1" if self._controller.manual_hidden else "mati2"
+        pix = render_sprite_pixmap(
+            character_id=str(cfg["character"]),
+            frame=frame,
+            fg_color=str(cfg["fg"]),
+            bg_color=str(cfg["bg"]),
+            scale=2,
+            transparent_shape=True,
+            reverse_video=bool(cfg["reverse_video"]),
+            dimmed=self._controller.manual_hidden,
+        )
+        icon = QIcon(pix)
+        self._tray.setIcon(icon)
+        self._app.setWindowIcon(icon)
+        self._tray.setToolTip(f"Oneko — {self._controller.status_summary()}")
+
+        self._show_action.blockSignals(True)
+        self._show_action.setChecked(not self._controller.manual_hidden)
+        self._show_action.blockSignals(False)
+
+        self._hide_fs_action.blockSignals(True)
+        self._hide_fs_action.setChecked(bool(cfg["hide_on_fullscreen"]))
+        self._hide_fs_action.blockSignals(False)
+
+        act = self._char_actions.get(str(cfg["character"]))
+        if act is not None:
+            act.setChecked(True)
+        sact = self._scale_actions.get(int(cfg["scale"]))
+        if sact is not None:
+            sact.setChecked(True)
+
+    @pyqtSlot()
+    def open_settings(self) -> None:
+        if self._dialog is None:
+            self._dialog = SettingsDialog(self._controller)
+        else:
+            self._dialog.load_from_config(self._controller.config)
+        self._dialog.show()
+        self._dialog.raise_()
+        self._dialog.activateWindow()
+
+
+def try_open_existing_settings() -> bool:
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        return False
+    iface = QDBusInterface(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, bus)
+    if not iface.isValid():
+        return False
+    reply = iface.call("OpenSettings")
+    return reply.type() != QDBusMessage.MessageType.ErrorMessage
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Oneko tray controller and configuration GUI")
+    parser.add_argument(
+        "--show-settings",
+        action="store_true",
+        help="Open the configuration window immediately on launch",
+    )
+    parser.add_argument(
+        "--open-settings",
+        action="store_true",
+        help="Focus the settings window of an already-running Oneko daemon, or launch one",
+    )
+    args = parser.parse_args()
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("Oneko")
+    app.setDesktopFileName("oneko-settings")
+    app.setQuitOnLastWindowClosed(False)
+
+    if args.open_settings:
+        if try_open_existing_settings():
+            return 0
+        args.show_settings = True
+
+    bus = QDBusConnection.sessionBus()
+    if bus.isConnected() and not bus.registerService(DBUS_SERVICE):
+        # Another instance already owns the bus name.
+        if args.show_settings:
+            try_open_existing_settings()
+            return 0
+        print("oneko-tray: another instance is already running.", file=sys.stderr)
+        return 0
+
+    controller = OnekoController()
+    dbus_obj = OnekoDBusObject(controller)
+    if bus.isConnected():
+        bus.registerObject(
+            DBUS_PATH,
+            DBUS_INTERFACE,
+            dbus_obj,
+            QDBusConnection.RegisterOption.ExportScriptableSlots
+            | QDBusConnection.RegisterOption.ExportNonScriptableSlots,
+        )
+
+    tray_app = OnekoTrayApp(app, controller)
+    app.aboutToQuit.connect(controller.stop)
+
+    # Let Ctrl-C / SIGTERM cleanly quit the Qt event loop.
+    def _handle_sig(_signum, _frame):
+        app.quit()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    sig_pump = QTimer()
+    sig_pump.start(250)
+    sig_pump.timeout.connect(lambda: None)
+
+    controller.start()
+    if args.show_settings:
+        QTimer.singleShot(100, tray_app.open_settings)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
