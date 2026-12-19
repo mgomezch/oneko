@@ -2387,12 +2387,33 @@ CalcDxDy()
     }
 
     if (MinDistance > 0 && Length < (double)MinDistance - deadband) {
-        /* Cursor is inside personal space: flee away from the cursor until >= MinDistance. */
+        /* Cursor is inside personal space: flee away from the cursor until >= MinDistance.
+         * When the cursor sits on a screen edge or corner, push the virtual flee source
+         * slightly off-screen past that edge so the user can shoo the cat inward away from
+         * edges and out of corners instead of only sliding laterally. */
         MoveIntent = MOVE_INTENT_FLEEING;
+        double fleeLargeX = LargeX;
+        double fleeLargeY = LargeY;
+        const int edgeMargin = 10;
+        double edgePushX = (double)(BITMAP_WIDTH * ScaleFactor);
+        double edgePushY = (double)(BITMAP_HEIGHT * ScaleFactor);
+
+        if (RawMouseX <= DeskMinX + edgeMargin) {
+            fleeLargeX -= edgePushX;
+        } else if (RawMouseX >= DeskMaxX - 1 - edgeMargin) {
+            fleeLargeX += edgePushX;
+        }
+        if (RawMouseY <= DeskMinY + edgeMargin) {
+            fleeLargeY -= edgePushY;
+        } else if (RawMouseY >= DeskMaxY - 1 - edgeMargin) {
+            fleeLargeY += edgePushY;
+        }
+
+        double fleeLen = hypot(fleeLargeX, fleeLargeY);
         double ux, uy;
-        if (Length > 1e-6) {
-            ux = -LargeX / Length;
-            uy = -LargeY / Length;
+        if (fleeLen > 1e-6) {
+            ux = -fleeLargeX / fleeLen;
+            uy = -fleeLargeY / fleeLen;
         } else {
             double cx = (double)(DeskMinX + DeskMaxX) * 0.5 - (double)(NekoX + BITMAP_WIDTH * ScaleFactor / 2);
             double cy = (double)(DeskMinY + DeskMaxY) * 0.5 - (double)(NekoY + BITMAP_HEIGHT * ScaleFactor);
