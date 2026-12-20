@@ -172,10 +172,26 @@ def test_snooze_formatting_and_config_sanitization() -> None:
     text = oneko_gui.format_snooze_until(now + 1800, now_ts=now)
     assert "Snoozed until" in text and "30m left" in text
 
-    cfg = oneko_gui.sanitize_config({"snooze_until": -50})
-    assert cfg["snooze_until"] == 0.0
-    cfg2 = oneko_gui.sanitize_config({"snooze_until": 1234567890.5})
-    assert cfg2["snooze_until"] == 1234567890.5
+    cfg = oneko_gui.sanitize_config({"snooze_until": 1234567890.5})
+    assert "snooze_until" not in cfg
+
+
+def test_save_config_follows_symlink(monkeypatch, tmp_path) -> None:
+    repo_cfg = tmp_path / "repo" / "config.json"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text("{}", encoding="utf-8")
+
+    xdg_cfg = tmp_path / "xdg_config"
+    link_path = xdg_cfg / "oneko" / "config.json"
+    link_path.parent.mkdir(parents=True)
+    link_path.symlink_to(repo_cfg)
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_cfg))
+    oneko_gui.save_config(oneko_gui.sanitize_config({"character": "tora", "scale": 4}))
+
+    assert link_path.is_symlink()
+    assert link_path.resolve() == repo_cfg.resolve()
+    assert '"character": "tora"' in repo_cfg.read_text(encoding="utf-8")
 
 
 def test_translucency_sigmoid_and_cli_args() -> None:

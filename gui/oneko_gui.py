@@ -127,7 +127,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "close_range": 120,
     "fade_start_enabled": True,
     "fade_start_range": 360,
-    "snooze_until": 0.0,
 }
 
 def compute_translucency_percent(distance: float, cfg: Dict[str, Any]) -> float:
@@ -191,6 +190,33 @@ def config_path() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
     return base / "oneko" / "config.json"
+
+
+def state_path() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return base / "oneko" / "state.json"
+
+
+def load_state() -> Dict[str, Any]:
+    path = state_path()
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                until = max(0.0, float(raw.get("snooze_until", 0.0) or 0.0))
+                return {"snooze_until": until}
+        except Exception as exc:
+            print(f"oneko-tray: failed to read {path}: {exc}", file=sys.stderr)
+    return {"snooze_until": 0.0}
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    path = state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def runtime_socket_path() -> Path:
@@ -287,19 +313,21 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["close_range"] = max(0, min(5000, int(out["close_range"])))
     out["fade_start_enabled"] = bool(out["fade_start_enabled"])
     out["fade_start_range"] = max(0, min(5000, int(out["fade_start_range"])))
-    try:
-        out["snooze_until"] = max(0.0, float(out.get("snooze_until", 0.0) or 0.0))
-    except (TypeError, ValueError):
-        out["snooze_until"] = 0.0
+    out.pop("snooze_until", None)
     return out
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
     path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    target = path.resolve() if path.is_symlink() else path
+    clean = sanitize_config(cfg)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as exc:
+        print(f"oneko-tray: could not save config to {target}: {exc}", file=sys.stderr)
 
 
 def build_oneko_args(
@@ -541,6 +569,7 @@ class OnekoController(QObject):
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.config: Dict[str, Any] = load_config()
+        self._state: Dict[str, Any] = load_state()
         self.socket_path: Path = runtime_socket_path()
         self.manual_hidden: bool = False
         self.fullscreen_outputs: List[str] = []
@@ -571,13 +600,13 @@ class OnekoController(QObject):
         self._kwin = KWinFullscreenBridge(self)
 
         # Restore persisted snooze deadline if still in the future.
-        saved_until = float(self.config.get("snooze_until", 0.0))
+        saved_until = float(self._state.get("snooze_until", 0.0))
         if saved_until > time.time():
             self.manual_hidden = True
             self._schedule_snooze_tick()
         elif saved_until > 0.0:
-            self.config["snooze_until"] = 0.0
-            save_config(self.config)
+            self._state["snooze_until"] = 0.0
+            save_state(self._state)
 
     def start(self) -> None:
         self._stopping = False
@@ -769,10 +798,10 @@ class OnekoController(QObject):
         self.state_changed.emit()
 
     def is_snoozed(self) -> bool:
-        return float(self.config.get("snooze_until", 0.0)) > time.time()
+        return float(self._state.get("snooze_until", 0.0)) > time.time()
 
     def snooze_until(self) -> float:
-        return float(self.config.get("snooze_until", 0.0))
+        return float(self._state.get("snooze_until", 0.0))
 
     def _schedule_snooze_tick(self) -> None:
         until = self.snooze_until()
@@ -789,8 +818,8 @@ class OnekoController(QObject):
         if until <= 0.0:
             return
         if time.time() >= until:
-            self.config["snooze_until"] = 0.0
-            save_config(self.config)
+            self._state["snooze_until"] = 0.0
+            save_state(self._state)
             self.manual_hidden = False
             self._send_command("SHOW")
             self.state_changed.emit()
@@ -802,8 +831,8 @@ class OnekoController(QObject):
         if seconds <= 0:
             return
         until = time.time() + float(seconds)
-        self.config["snooze_until"] = until
-        save_config(self.config)
+        self._state["snooze_until"] = until
+        save_state(self._state)
         self.manual_hidden = True
         self._send_command("HIDE")
         self._schedule_snooze_tick()
@@ -811,9 +840,9 @@ class OnekoController(QObject):
 
     def cancel_snooze(self) -> None:
         self._snooze_timer.stop()
-        if self.config.get("snooze_until", 0.0) != 0.0:
-            self.config["snooze_until"] = 0.0
-            save_config(self.config)
+        if self._state.get("snooze_until", 0.0) != 0.0:
+            self._state["snooze_until"] = 0.0
+            save_state(self._state)
         self.manual_hidden = False
         self._send_command("SHOW")
         self.state_changed.emit()
@@ -821,9 +850,9 @@ class OnekoController(QObject):
     def set_manual_hidden(self, hidden: bool) -> None:
         self.manual_hidden = bool(hidden)
         self._snooze_timer.stop()
-        if self.config.get("snooze_until", 0.0) != 0.0:
-            self.config["snooze_until"] = 0.0
-            save_config(self.config)
+        if self._state.get("snooze_until", 0.0) != 0.0:
+            self._state["snooze_until"] = 0.0
+            save_state(self._state)
         self._send_command(
             f"CHASE_CONFIG {int(self.config['min_distance'])} "
             f"{int(self.config['max_distance'])} "
@@ -1879,7 +1908,6 @@ class SettingsDialog(QDialog):
                 "close_range": self._close_range_spin.value(),
                 "fade_start_enabled": self._fade_start_check.isChecked(),
                 "fade_start_range": self._fade_start_spin.value(),
-                "snooze_until": self._controller.snooze_until(),
             }
         )
 
