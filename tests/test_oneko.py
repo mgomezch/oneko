@@ -249,4 +249,28 @@ def test_wander_config_and_cli_args() -> None:
     assert "-no-wander" in off_args
 
 
+def test_zoomies_config_and_cli_args() -> None:
+    sock = Path("/run/user/1000/oneko.sock")
+    cfg = oneko_gui.sanitize_config({})
+    assert cfg["zoomies_enabled"] is True
+    assert cfg["zoomies_min_min"] == 15
+    assert cfg["zoomies_max_min"] == 45
+    assert cfg["zoomies_duration_sec"] == 15
+
+    clamped = oneko_gui.sanitize_config({"zoomies_min_min": 60, "zoomies_max_min": 10})
+    assert clamped["zoomies_max_min"] == 60
+
+    args = oneko_gui.build_oneko_args(cfg, sock)
+    assert "-zoomies" in args
+    assert args[args.index("-zoomies-min") + 1] == "900"
+    assert args[args.index("-zoomies-max") + 1] == "2700"
+    assert args[args.index("-zoomies-duration") + 1] == "15"
+
+    off_args = oneko_gui.build_oneko_args(
+        oneko_gui.sanitize_config({"zoomies_enabled": False}), sock
+    )
+    assert "-no-zoomies" in off_args
+
+
+
 

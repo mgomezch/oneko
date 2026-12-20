@@ -102,6 +102,17 @@ Bool    Wandering = False;                 /* currently strolling to a wander ta
 int     WanderTargetX = 0;
 int     WanderTargetY = 0;
 long long NextWanderUsec = 0;
+Bool    ZoomiesEnabled = True;             /* periodic vigorous zoomies bursts */
+int     ZoomiesMinSec = 900;               /* min seconds between zoomies (15 min) */
+int     ZoomiesMaxSec = 2700;              /* max seconds between zoomies (45 min) */
+int     ZoomiesDurationSec = 15;           /* duration of each zoomies burst (sec) */
+Bool    ZoomiesActive = False;
+long long NextZoomiesUsec = 0;
+long long ZoomiesEndUsec = 0;
+Bool    ZoomiesHasTarget = False;
+int     ZoomiesTargetX = 0;
+int     ZoomiesTargetY = 0;
+int     ZoomiesPawTicksLeft = 0;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
@@ -1127,6 +1138,7 @@ ComputeCurrentAlpha(void)
 static void RefreshAlphaNow(void);
 static Bool IsOutputFullscreen(const char *name);
 static Bool RectsIntersect(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh);
+void SetNekoState(int SetValue);
 
 static void
 ScheduleNextWander(void)
@@ -1239,6 +1251,112 @@ PickWanderTarget(int *outX, int *outY)
     *outX = bestX;
     *outY = bestY;
     return True;
+}
+
+static void
+ScheduleNextZoomies(void)
+{
+    if (!ZoomiesEnabled) {
+        NextZoomiesUsec = 0;
+        return;
+    }
+    int minS = ZoomiesMinSec < 1 ? 1 : ZoomiesMinSec;
+    int maxS = ZoomiesMaxSec < minS ? minS : ZoomiesMaxSec;
+    double u = (double)rand() / ((double)RAND_MAX + 1.0);
+    double waitSec = (double)minS + u * (double)(maxS - minS);
+    NextZoomiesUsec = MonotonicUsec() + (long long)(waitSec * 1000000.0);
+}
+
+static Bool
+PickZoomiesTarget(int *outX, int *outY)
+{
+    int catW = BITMAP_WIDTH * ScaleFactor;
+    int catH = BITMAP_HEIGHT * ScaleFactor;
+    int minX = DeskMinX;
+    int minY = DeskMinY;
+    int maxX = DeskMaxX - catW;
+    int maxY = DeskMaxY - catH;
+    if (maxX < minX || maxY < minY) {
+        return False;
+    }
+
+    double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+    int bestX = NekoX, bestY = NekoY;
+    int bestScore = -1000000;
+    Bool found = False;
+
+    for (int attempt = 0; attempt < 40; attempt++) {
+        int cx, cy;
+        /* ~30% of waypoints aim right at an edge so the cat darts to paw/scratch at it. */
+        int edgeRoll = rand() % 10;
+        if (edgeRoll < 3) {
+            int side = rand() % 4;
+            cx = minX + (maxX > minX ? rand() % (maxX - minX + 1) : 0);
+            cy = minY + (maxY > minY ? rand() % (maxY - minY + 1) : 0);
+            if (side == 0) cx = minX;
+            else if (side == 1) cx = maxX;
+            else if (side == 2) cy = minY;
+            else cy = maxY;
+        } else {
+            cx = minX + (maxX > minX ? rand() % (maxX - minX + 1) : 0);
+            cy = minY + (maxY > minY ? rand() % (maxY - minY + 1) : 0);
+        }
+
+        double travel = hypot((double)(cx - NekoX), (double)(cy - NekoY));
+        if (travel < 48.0) {
+            continue;
+        }
+        if (PointOnFullscreenMonitor(cx, cy, catW, catH)) {
+            continue;
+        }
+
+        int score = 100;
+        if (ExternalPointerValid || HaveRawMouse) {
+            double ax = (double)cx + (double)catW * 0.5;
+            double ay = (double)cy + (double)catH;
+            double dCur = hypot((double)MouseX - ax, (double)MouseY - ay);
+            if (MinDistance > 0 && dCur < (double)MinDistance + 16.0) {
+                score -= 500;
+            }
+            if (MaxDistance > 0 && MaxDistanceMode != MAX_DIST_OFF && dCur > effMax - 16.0) {
+                score -= 500;
+            }
+        }
+        if (travel >= 220.0) score += 50;
+        if (travel >= 420.0) score += 40;
+
+        if (!found || score > bestScore) {
+            bestScore = score;
+            bestX = cx;
+            bestY = cy;
+            found = True;
+            if (score >= 190) {
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        return False;
+    }
+    *outX = bestX;
+    *outY = bestY;
+    return True;
+}
+
+static void
+StartZoomies(void)
+{
+    int dur = ZoomiesDurationSec < 1 ? 1 : ZoomiesDurationSec;
+    ZoomiesActive = True;
+    ZoomiesEndUsec = MonotonicUsec() + (long long)dur * 1000000LL;
+    Wandering = False;
+    ZoomiesHasTarget = False;
+    ZoomiesPawTicksLeft = 0;
+    if (PickZoomiesTarget(&ZoomiesTargetX, &ZoomiesTargetY)) {
+        ZoomiesHasTarget = True;
+    }
+    SetNekoState(NEKO_AWAKE);
 }
 
 static const char *
@@ -1670,6 +1788,30 @@ HandleControlCommand(int fd, char *line)
         } else {
             SendReply(fd, "ERR invalid WANDER_CONFIG\n");
         }
+    } else if (strncmp(line, "ZOOMIES_CONFIG ", 15) == 0) {
+        int en = 1, minS = 900, maxS = 2700, durS = 15;
+        if (sscanf(line + 15, "%d %d %d %d", &en, &minS, &maxS, &durS) == 4) {
+            ZoomiesEnabled = en ? True : False;
+            ZoomiesMinSec = ClampInt(minS, 1, 86400);
+            ZoomiesMaxSec = ClampInt(maxS, ZoomiesMinSec, 86400);
+            ZoomiesDurationSec = ClampInt(durS, 1, 600);
+            if (!ZoomiesEnabled) {
+                ZoomiesActive = False;
+                ZoomiesHasTarget = False;
+                ZoomiesPawTicksLeft = 0;
+                NextZoomiesUsec = 0;
+            } else if (!ZoomiesActive) {
+                ScheduleNextZoomies();
+            }
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR invalid ZOOMIES_CONFIG\n");
+        }
+    } else if (strcmp(line, "TRIGGER_ZOOMIES") == 0) {
+        if (!IsHidden) {
+            StartZoomies();
+        }
+        SendReply(fd, "OK\n");
     } else if (strncmp(line, "POINTER ", 8) == 0) {
         int px = 0, py = 0;
         if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
@@ -1712,7 +1854,7 @@ HandleControlCommand(int fd, char *line)
         }
         char reply[1024];
         snprintf(reply, sizeof(reply),
-                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d zoomies=%d zoomies_en=%d monitors=%d fs_outputs=%s\n",
                  UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
@@ -1730,6 +1872,8 @@ HandleControlCommand(int fd, char *line)
                  (unsigned int)ComputeCurrentAlpha(),
                  Wandering ? 1 : 0,
                  WanderEnabled ? 1 : 0,
+                 ZoomiesActive ? 1 : 0,
+                 ZoomiesEnabled ? 1 : 0,
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -2341,6 +2485,93 @@ CalcDxDy()
 
     double deadband = (MinDistance > 0) ? 2.0 : 0.0;
 
+    if (ZoomiesActive) {
+        double zoomSpeed = NekoSpeed * 1.6;
+        if (zoomSpeed < NekoSpeed + 4.0) {
+            zoomSpeed = NekoSpeed + 4.0;
+        }
+        double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+
+        /* Still strictly obey distance bounds during zoomies! */
+        if (MinDistance > 0 && Length < (double)MinDistance - deadband) {
+            ZoomiesHasTarget = False;
+            ZoomiesPawTicksLeft = 0;
+            MoveIntent = MOVE_INTENT_FLEEING;
+            double fleeLargeX = LargeX;
+            double fleeLargeY = LargeY;
+            const int edgeMargin = 10;
+            double edgePushX = (double)(BITMAP_WIDTH * ScaleFactor);
+            double edgePushY = (double)(BITMAP_HEIGHT * ScaleFactor);
+            if (RawMouseX <= DeskMinX + edgeMargin) fleeLargeX -= edgePushX;
+            else if (RawMouseX >= DeskMaxX - 1 - edgeMargin) fleeLargeX += edgePushX;
+            if (RawMouseY <= DeskMinY + edgeMargin) fleeLargeY -= edgePushY;
+            else if (RawMouseY >= DeskMaxY - 1 - edgeMargin) fleeLargeY += edgePushY;
+            double fleeLen = hypot(fleeLargeX, fleeLargeY);
+            double ux = fleeLen > 1e-6 ? (-fleeLargeX / fleeLen) : 1.0;
+            double uy = fleeLen > 1e-6 ? (-fleeLargeY / fleeLen) : 0.0;
+            double retreat = (double)MinDistance - Length;
+            double step = retreat <= zoomSpeed ? retreat : zoomSpeed;
+            NekoMoveDx = (int)round(step * ux);
+            NekoMoveDy = (int)round(step * uy);
+            return;
+        }
+        if (MaxDistance > 0 && MaxDistanceMode != MAX_DIST_OFF && Length > effMax) {
+            ZoomiesHasTarget = False;
+            ZoomiesPawTicksLeft = 0;
+            MoveIntent = MOVE_INTENT_CHASING;
+            double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
+            double step = zoomSpeed;
+            if (MaxDistanceMode == MAX_DIST_LEASH) {
+                double overshoot = Length - effMax;
+                if (overshoot > step) step = overshoot;
+            }
+            if (remaining <= step) step = remaining;
+            NekoMoveDx = (int)round((step * LargeX) / Length);
+            NekoMoveDy = (int)round((step * LargeY) / Length);
+            return;
+        }
+        if (ZoomiesPawTicksLeft > 0) {
+            NekoMoveDx = NekoMoveDy = 0;
+            return;
+        }
+        if (!ZoomiesHasTarget) {
+            if (PickZoomiesTarget(&ZoomiesTargetX, &ZoomiesTargetY)) {
+                ZoomiesHasTarget = True;
+            } else {
+                NekoMoveDx = NekoMoveDy = 0;
+                return;
+            }
+        }
+        double zx = (double)(ZoomiesTargetX - NekoX);
+        double zy = (double)(ZoomiesTargetY - NekoY);
+        double zLen = hypot(zx, zy);
+        if (zLen < 4.0) {
+            ZoomiesHasTarget = False;
+            /* ~45% chance to pause and playfully paw/claw, otherwise dart straight to a new target! */
+            if ((rand() % 100) < 45) {
+                ZoomiesPawTicksLeft = 4 + (rand() % 5);
+                NekoMoveDx = NekoMoveDy = 0;
+            } else if (PickZoomiesTarget(&ZoomiesTargetX, &ZoomiesTargetY)) {
+                ZoomiesHasTarget = True;
+                zx = (double)(ZoomiesTargetX - NekoX);
+                zy = (double)(ZoomiesTargetY - NekoY);
+                zLen = hypot(zx, zy);
+                double step = zLen <= zoomSpeed ? zLen : zoomSpeed;
+                NekoMoveDx = zLen > 1e-6 ? (int)round((step * zx) / zLen) : 0;
+                NekoMoveDy = zLen > 1e-6 ? (int)round((step * zy) / zLen) : 0;
+            } else {
+                NekoMoveDx = NekoMoveDy = 0;
+            }
+        } else if (zLen <= zoomSpeed) {
+            NekoMoveDx = ZoomiesTargetX - NekoX;
+            NekoMoveDy = ZoomiesTargetY - NekoY;
+        } else {
+            NekoMoveDx = (int)round((zoomSpeed * zx) / zLen);
+            NekoMoveDy = (int)round((zoomSpeed * zy) / zLen);
+        }
+        return;
+    }
+
     if (Wandering) {
         double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
         Bool mouseMoved = !((PrevMouseX >= MouseX - IdleSpace
@@ -2492,12 +2723,103 @@ CalcDxDy()
 void
 NekoThinkDraw()
 {
+    long long nowUsec = MonotonicUsec();
+    if (ZoomiesActive) {
+        if (IsHidden || nowUsec >= ZoomiesEndUsec) {
+            ZoomiesActive = False;
+            ZoomiesHasTarget = False;
+            ZoomiesPawTicksLeft = 0;
+            ScheduleNextZoomies();
+            if (!IsHidden) {
+                SetNekoState(NEKO_STOP);
+            }
+        }
+    } else if (ZoomiesEnabled && !IsHidden && NextZoomiesUsec > 0 && nowUsec >= NextZoomiesUsec) {
+        StartZoomies();
+    }
+
     CalcDxDy();
     UpdateHiddenState();
 
     DrawNeko(NekoX, NekoY, CurrentNekoAnimation());
 
     TickCount();
+
+    if (ZoomiesActive) {
+        switch (NekoState) {
+        case NEKO_AWAKE:
+            if (NekoStateCount >= 1) {
+                NekoDirection();
+            }
+            break;
+        case NEKO_U_MOVE:
+        case NEKO_D_MOVE:
+        case NEKO_L_MOVE:
+        case NEKO_R_MOVE:
+        case NEKO_UL_MOVE:
+        case NEKO_UR_MOVE:
+        case NEKO_DL_MOVE:
+        case NEKO_DR_MOVE:
+            NekoX += NekoMoveDx;
+            NekoY += NekoMoveDy;
+            if (IsWindowOver() && IsNekoDontMove()) {
+                ZoomiesHasTarget = False;
+                ZoomiesPawTicksLeft = 4 + (rand() % 4);
+                SetNekoState(NEKO_STOP);
+            } else {
+                NekoDirection();
+            }
+            break;
+        case NEKO_STOP:
+            if (NekoMoveDx != 0 || NekoMoveDy != 0) {
+                NekoDirection();
+                break;
+            }
+            if (ZoomiesPawTicksLeft > 0) {
+                if (NekoX <= DeskMinX + 4) {
+                    SetNekoState(NEKO_L_TOGI);
+                } else if (NekoX >= DeskMaxX - BITMAP_WIDTH * ScaleFactor - 4) {
+                    SetNekoState(NEKO_R_TOGI);
+                } else if (NekoY <= DeskMinY + 4) {
+                    SetNekoState(NEKO_U_TOGI);
+                } else if (NekoY >= DeskMaxY - BITMAP_HEIGHT * ScaleFactor - 4) {
+                    SetNekoState(NEKO_D_TOGI);
+                } else {
+                    SetNekoState((rand() % 2 == 0) ? NEKO_JARE : NEKO_KAKI);
+                }
+            } else {
+                ZoomiesHasTarget = False;
+            }
+            break;
+        case NEKO_JARE:
+        case NEKO_KAKI:
+        case NEKO_U_TOGI:
+        case NEKO_D_TOGI:
+        case NEKO_L_TOGI:
+        case NEKO_R_TOGI:
+            if (NekoMoveDx != 0 || NekoMoveDy != 0) {
+                ZoomiesPawTicksLeft = 0;
+                NekoDirection();
+                break;
+            }
+            if (ZoomiesPawTicksLeft > 0) {
+                ZoomiesPawTicksLeft--;
+            }
+            if (ZoomiesPawTicksLeft <= 0 || NekoStateCount >= 5) {
+                ZoomiesPawTicksLeft = 0;
+                ZoomiesHasTarget = False;
+                SetNekoState(NEKO_STOP);
+            }
+            break;
+        default:
+            /* Never yawn or sleep during zoomies! */
+            ZoomiesPawTicksLeft = 0;
+            SetNekoState(NEKO_AWAKE);
+            break;
+        }
+        Interval();
+        return;
+    }
 
     switch (NekoState) {
     case NEKO_STOP:
@@ -2730,6 +3052,7 @@ ProcessNeko()
   NekoLastY = NekoY;
 
   SetNekoState(NEKO_STOP);
+  ScheduleNextZoomies();
   UpdateHiddenState();
 
   long long tickUsec = IntervalTime > 1000L ? (long long)IntervalTime : 1000L;
@@ -2757,7 +3080,14 @@ ProcessNeko()
 
     if (!sleepForever && now >= nextTick) {
       NekoThinkDraw();
-      nextTick = now + tickUsec;
+      long long stepTick = tickUsec;
+      if (ZoomiesActive) {
+        stepTick = (tickUsec * 2) / 3;
+        if (tickUsec >= 40000LL && stepTick < 40000LL) {
+          stepTick = 40000LL;
+        }
+      }
+      nextTick = now + stepTick;
       if (!ProcessEvent()) {
         break;
       }
@@ -2880,6 +3210,11 @@ char    *message[] = {
 "-wander-min <sec>      : Minimum sleep seconds before wandering (default 30).",
 "-wander-max <sec>      : Maximum sleep seconds before wandering (default 90).",
 "-wander-radius <px>    : Max stroll distance in px (0 = anywhere on screen, default 450).",
+"-zoomies               : Enable periodic vigorous zoomies bursts (default).",
+"-no-zoomies            : Disable zoomies bursts.",
+"-zoomies-min <sec>     : Minimum seconds between zoomies (default 900).",
+"-zoomies-max <sec>     : Maximum seconds between zoomies (default 2700).",
+"-zoomies-duration <s>  : Duration of each zoomies burst in seconds (default 15).",
 "-name <name>           : set window name of neko.",
 "-towindow              : Neko chases selected window.",
 "-toname <name>         : Neko chases specified window.",
@@ -3096,6 +3431,39 @@ GetArguments(argc, argv, theDisplayName)
         WanderRadius = ClampInt(atoi(argv[ArgCounter]), 0, 10000);
       } else {
         fprintf(stderr, "%s: -wander-radius option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-zoomies") == 0) {
+      ZoomiesEnabled = True;
+    }
+    else if (strcmp(argv[ArgCounter], "-no-zoomies") == 0) {
+      ZoomiesEnabled = False;
+    }
+    else if (strcmp(argv[ArgCounter], "-zoomies-min") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        ZoomiesMinSec = ClampInt(atoi(argv[ArgCounter]), 1, 86400);
+      } else {
+        fprintf(stderr, "%s: -zoomies-min option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-zoomies-max") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        ZoomiesMaxSec = ClampInt(atoi(argv[ArgCounter]), 1, 86400);
+      } else {
+        fprintf(stderr, "%s: -zoomies-max option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-zoomies-duration") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        ZoomiesDurationSec = ClampInt(atoi(argv[ArgCounter]), 1, 600);
+      } else {
+        fprintf(stderr, "%s: -zoomies-duration option error.\n", ProgramName);
         exit(1);
       }
     }

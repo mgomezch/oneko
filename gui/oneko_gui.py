@@ -58,6 +58,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QSystemTrayIcon,
@@ -107,6 +108,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "wander_min_sec": 30,
     "wander_max_sec": 90,
     "wander_radius": 450,
+    "zoomies_enabled": True,
+    "zoomies_min_min": 15,
+    "zoomies_max_min": 45,
+    "zoomies_duration_sec": 15,
     "offset_x": 0,
     "offset_y": 0,
     "follow_mode": "cursor",  # "cursor" | "focus" | "window_name"
@@ -261,6 +266,10 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["wander_min_sec"] = max(1, min(3600, int(out["wander_min_sec"])))
     out["wander_max_sec"] = max(out["wander_min_sec"], min(3600, int(out["wander_max_sec"])))
     out["wander_radius"] = max(0, min(5000, int(out["wander_radius"])))
+    out["zoomies_enabled"] = bool(out["zoomies_enabled"])
+    out["zoomies_min_min"] = max(1, min(1440, int(out["zoomies_min_min"])))
+    out["zoomies_max_min"] = max(out["zoomies_min_min"], min(1440, int(out["zoomies_max_min"])))
+    out["zoomies_duration_sec"] = max(3, min(300, int(out["zoomies_duration_sec"])))
     out["offset_x"] = max(-500, min(500, int(out["offset_x"])))
     out["offset_y"] = max(-500, min(500, int(out["offset_y"])))
     if out["follow_mode"] not in ("cursor", "focus", "window_name"):
@@ -348,6 +357,20 @@ def build_oneko_args(
         )
     else:
         args.append("-no-wander")
+    if cfg["zoomies_enabled"]:
+        args.extend(
+            [
+                "-zoomies",
+                "-zoomies-min",
+                str(int(cfg["zoomies_min_min"]) * 60),
+                "-zoomies-max",
+                str(int(cfg["zoomies_max_min"]) * 60),
+                "-zoomies-duration",
+                str(int(cfg["zoomies_duration_sec"])),
+            ]
+        )
+    else:
+        args.append("-no-zoomies")
     if cfg["nocursor"]:
         args.append("-nocursor")
     if cfg["translucency_enabled"]:
@@ -419,6 +442,10 @@ class OnekoDBusObject(QObject):
     @pyqtSlot()
     def CancelSnooze(self) -> None:
         self._controller.cancel_snooze()
+
+    @pyqtSlot()
+    def TriggerZoomies(self) -> None:
+        self._controller.trigger_zoomies()
 
     @pyqtSlot(result=str)
     def GetStatus(self) -> str:
@@ -680,7 +707,23 @@ class OnekoController(QObject):
         )
         self._send_translucency_config(self.config)
         self._send_wander_config(self.config)
+        self._send_zoomies_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
+        self.state_changed.emit()
+
+    def _send_zoomies_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"ZOOMIES_CONFIG "
+            f"{1 if cfg['zoomies_enabled'] else 0} "
+            f"{int(cfg['zoomies_min_min']) * 60} "
+            f"{int(cfg['zoomies_max_min']) * 60} "
+            f"{int(cfg['zoomies_duration_sec'])}"
+        )
+
+    def trigger_zoomies(self) -> None:
+        if self.manual_hidden:
+            self.cancel_snooze()
+        self._send_command("TRIGGER_ZOOMIES")
         self.state_changed.emit()
 
     def _send_wander_config(self, cfg: Dict[str, Any]) -> None:
@@ -789,7 +832,23 @@ class OnekoController(QObject):
         )
         self._send_translucency_config(self.config)
         self._send_wander_config(self.config)
+        self._send_zoomies_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
+        self.state_changed.emit()
+
+    def _send_zoomies_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"ZOOMIES_CONFIG "
+            f"{1 if cfg['zoomies_enabled'] else 0} "
+            f"{int(cfg['zoomies_min_min']) * 60} "
+            f"{int(cfg['zoomies_max_min']) * 60} "
+            f"{int(cfg['zoomies_duration_sec'])}"
+        )
+
+    def trigger_zoomies(self) -> None:
+        if self.manual_hidden:
+            self.cancel_snooze()
+        self._send_command("TRIGGER_ZOOMIES")
         self.state_changed.emit()
 
     def _send_wander_config(self, cfg: Dict[str, Any]) -> None:
@@ -840,6 +899,10 @@ class OnekoController(QObject):
             "wander_min_sec",
             "wander_max_sec",
             "wander_radius",
+            "zoomies_enabled",
+            "zoomies_min_min",
+            "zoomies_max_min",
+            "zoomies_duration_sec",
             "snooze_until",
         }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
@@ -859,6 +922,7 @@ class OnekoController(QObject):
             )
             self._send_translucency_config(clean)
             self._send_wander_config(clean)
+            self._send_zoomies_config(clean)
             self.state_changed.emit()
         else:
             self.restart_child()
@@ -1488,8 +1552,64 @@ class SettingsDialog(QDialog):
         wander_form.addRow("Max stroll distance:", self._wander_radius_spin)
 
         layout.addWidget(wander_group)
+
+        # Zoomies bursts
+        zoomies_group = QGroupBox("Zoomies")
+        zoomies_form = QFormLayout(zoomies_group)
+        zoomies_form.setSpacing(8)
+
+        self._zoomies_check = QCheckBox(
+            "Occasionally get the zoomies (vigorous running & pawing, no sleeping)"
+        )
+        self._zoomies_check.toggled.connect(self._on_zoomies_ui_changed)
+        zoomies_form.addRow("", self._zoomies_check)
+
+        z_int_row = QWidget()
+        z_int_layout = QHBoxLayout(z_int_row)
+        z_int_layout.setContentsMargins(0, 0, 0, 0)
+        self._zoomies_min_spin = QSpinBox()
+        self._zoomies_min_spin.setRange(1, 1440)
+        self._zoomies_min_spin.setSingleStep(5)
+        self._zoomies_min_spin.setSuffix(" min")
+        self._zoomies_min_spin.valueChanged.connect(self._on_zoomies_min_changed)
+
+        self._zoomies_max_spin = QSpinBox()
+        self._zoomies_max_spin.setRange(1, 1440)
+        self._zoomies_max_spin.setSingleStep(5)
+        self._zoomies_max_spin.setSuffix(" min")
+        self._zoomies_max_spin.valueChanged.connect(self._on_zoomies_max_changed)
+
+        z_int_layout.addWidget(QLabel("Every"))
+        z_int_layout.addWidget(self._zoomies_min_spin)
+        z_int_layout.addWidget(QLabel("to"))
+        z_int_layout.addWidget(self._zoomies_max_spin)
+        z_int_layout.addStretch(1)
+        zoomies_form.addRow("Frequency:", z_int_row)
+
+        z_dur_row = QWidget()
+        z_dur_layout = QHBoxLayout(z_dur_row)
+        z_dur_layout.setContentsMargins(0, 0, 0, 0)
+        self._zoomies_dur_spin = QSpinBox()
+        self._zoomies_dur_spin.setRange(3, 300)
+        self._zoomies_dur_spin.setSingleStep(5)
+        self._zoomies_dur_spin.setSuffix(" s")
+
+        trigger_z_btn = QPushButton("Trigger zoomies now")
+        trigger_z_btn.clicked.connect(self._on_trigger_zoomies_now)
+
+        z_dur_layout.addWidget(self._zoomies_dur_spin)
+        z_dur_layout.addStretch(1)
+        z_dur_layout.addWidget(trigger_z_btn)
+        zoomies_form.addRow("Duration:", z_dur_row)
+
+        layout.addWidget(zoomies_group)
         layout.addStretch(1)
-        return page
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(page)
+        return scroll
 
     def _build_fullscreen_tab(self) -> QWidget:
         page = QWidget()
@@ -1627,6 +1747,24 @@ class SettingsDialog(QDialog):
         if self._wander_min_spin.value() > value:
             self._wander_min_spin.setValue(value)
 
+    def _on_zoomies_ui_changed(self) -> None:
+        en = self._zoomies_check.isChecked()
+        self._zoomies_min_spin.setEnabled(en)
+        self._zoomies_max_spin.setEnabled(en)
+        self._zoomies_dur_spin.setEnabled(en)
+
+    def _on_zoomies_min_changed(self, value: int) -> None:
+        if self._zoomies_max_spin.value() < value:
+            self._zoomies_max_spin.setValue(value)
+
+    def _on_zoomies_max_changed(self, value: int) -> None:
+        if self._zoomies_min_spin.value() > value:
+            self._zoomies_min_spin.setValue(value)
+
+    def _on_trigger_zoomies_now(self) -> None:
+        self._controller.apply_config(self.collect_config())
+        self._controller.trigger_zoomies()
+
     def load_from_config(self, cfg: Dict[str, Any]) -> None:
         idx = self._char_combo.findData(cfg["character"])
         self._char_combo.setCurrentIndex(max(0, idx))
@@ -1659,6 +1797,15 @@ class SettingsDialog(QDialog):
         self._wander_max_spin.blockSignals(False)
         self._wander_radius_spin.setValue(int(cfg["wander_radius"]))
         self._on_wander_ui_changed()
+        self._zoomies_check.setChecked(bool(cfg["zoomies_enabled"]))
+        self._zoomies_min_spin.blockSignals(True)
+        self._zoomies_max_spin.blockSignals(True)
+        self._zoomies_min_spin.setValue(int(cfg["zoomies_min_min"]))
+        self._zoomies_max_spin.setValue(int(cfg["zoomies_max_min"]))
+        self._zoomies_min_spin.blockSignals(False)
+        self._zoomies_max_spin.blockSignals(False)
+        self._zoomies_dur_spin.setValue(int(cfg["zoomies_duration_sec"]))
+        self._on_zoomies_ui_changed()
         self._offset_x_spin.setValue(int(cfg["offset_x"]))
         self._offset_y_spin.setValue(int(cfg["offset_y"]))
 
@@ -1711,6 +1858,10 @@ class SettingsDialog(QDialog):
                 "wander_min_sec": self._wander_min_spin.value(),
                 "wander_max_sec": self._wander_max_spin.value(),
                 "wander_radius": self._wander_radius_spin.value(),
+                "zoomies_enabled": self._zoomies_check.isChecked(),
+                "zoomies_min_min": self._zoomies_min_spin.value(),
+                "zoomies_max_min": self._zoomies_max_spin.value(),
+                "zoomies_duration_sec": self._zoomies_dur_spin.value(),
                 "offset_x": self._offset_x_spin.value(),
                 "offset_y": self._offset_y_spin.value(),
                 "follow_mode": self._follow_combo.currentData(),
@@ -1893,6 +2044,10 @@ class OnekoTrayApp(QObject):
             lambda checked: self._quick_set("translucency_enabled", bool(checked))
         )
         self._menu.addAction(self._translucent_action)
+
+        self._zoomies_trigger_action = QAction("Trigger zoomies!", self._menu)
+        self._zoomies_trigger_action.triggered.connect(self._controller.trigger_zoomies)
+        self._menu.addAction(self._zoomies_trigger_action)
 
         self._menu.addSeparator()
 
