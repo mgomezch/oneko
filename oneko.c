@@ -8,6 +8,7 @@ static char rcsid[] = "$Header: /home/sun/unix/kato/xsam/oneko/oneko.c,v 1.5 90/
 
 #include "oneko.h"
 #include "patchlevel.h"
+#include "mind.h"
 #ifdef USE_WAYLAND
 #include "wayland_backend.h"
 #endif
@@ -113,6 +114,11 @@ Bool    ZoomiesHasTarget = False;
 int     ZoomiesTargetX = 0;
 int     ZoomiesTargetY = 0;
 int     ZoomiesPawTicksLeft = 0;
+MindState CatMind;
+MindDirective CurrentMindDir;
+Bool    PendingWindowNovelty = False;
+Bool    PendingMindTouch = False;
+long long LastMindUpdateUsec = 0;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
 int     ReverseVideo = NOTDEFINED;      /*   reverse    */
@@ -1809,17 +1815,58 @@ HandleControlCommand(int fd, char *line)
         }
     } else if (strcmp(line, "TRIGGER_ZOOMIES") == 0) {
         if (!IsHidden) {
+            if (CatMind.cfg.enabled) {
+                MindApplyStimulus(&CatMind, MIND_STIM_ZOOMIES);
+            }
             StartZoomies();
         }
         SendReply(fd, "OK\n");
+    } else if (strncmp(line, "MIND_CONFIG ", 12) == 0) {
+        int en = 1, playP = 55, boldP = 55, socP = 55;
+        if (sscanf(line + 12, "%d %d %d %d", &en, &playP, &boldP, &socP) == 4) {
+            MindSetConfig(&CatMind, en, playP, boldP, socP);
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR invalid MIND_CONFIG\n");
+        }
+    } else if (strncmp(line, "MIND_STIMULUS ", 14) == 0) {
+        const char *st = line + 14;
+        if (strcmp(st, "pet") == 0) {
+            MindApplyStimulus(&CatMind, MIND_STIM_PET);
+            SendReply(fd, "OK\n");
+        } else if (strcmp(st, "play") == 0) {
+            MindApplyStimulus(&CatMind, MIND_STIM_PLAY);
+            SendReply(fd, "OK\n");
+        } else if (strcmp(st, "startle") == 0) {
+            MindApplyStimulus(&CatMind, MIND_STIM_STARTLE);
+            if (!IsHidden && NekoState == NEKO_SLEEP) {
+                SetNekoState(NEKO_AWAKE);
+            }
+            SendReply(fd, "OK\n");
+        } else if (strcmp(st, "zoomies") == 0) {
+            MindApplyStimulus(&CatMind, MIND_STIM_ZOOMIES);
+            if (!IsHidden) {
+                StartZoomies();
+            }
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR unknown stimulus\n");
+        }
+    } else if (strcmp(line, "MIND_STATUS") == 0) {
+        char mBuf[512];
+        MindFormatStatus(&CatMind, mBuf, sizeof(mBuf));
+        SendReply(fd, mBuf);
     } else if (strncmp(line, "POINTER ", 8) == 0) {
         int px = 0, py = 0;
         if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
-            if (NekoState == NEKO_SLEEP && PersistentSleep && !IsHidden) {
+            if (!IsHidden) {
                 int oldX = ExternalPointerValid ? ExternalPointerX : px;
                 int oldY = ExternalPointerValid ? ExternalPointerY : py;
                 if (CheckPointerTouchCat(oldX, oldY, px, py)) {
-                    PendingSleepTouch = True;
+                    PendingMindTouch = True;
+                    if (NekoState == NEKO_SLEEP && PersistentSleep) {
+                        PendingSleepTouch = True;
+                    }
                 }
             }
             ExternalPointerX = px;
@@ -1835,6 +1882,11 @@ HandleControlCommand(int fd, char *line)
     } else if (strncmp(line, "ACTIVE_WINDOW ", 14) == 0) {
         int fx = 0, fy = 0, fw = 0, fh = 0;
         if (sscanf(line + 14, "%d %d %d %d", &fx, &fy, &fw, &fh) == 4 && fw > 0 && fh > 0) {
+            if (!ExternalFocusValid
+                || abs(fx - ExternalFocusX) > 40 || abs(fy - ExternalFocusY) > 40
+                || abs(fw - ExternalFocusW) > 60 || abs(fh - ExternalFocusH) > 60) {
+                PendingWindowNovelty = True;
+            }
             ExternalFocusX = fx;
             ExternalFocusY = fy;
             ExternalFocusW = fw;
@@ -1854,7 +1906,7 @@ HandleControlCommand(int fd, char *line)
         }
         char reply[1024];
         snprintf(reply, sizeof(reply),
-                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d zoomies=%d zoomies_en=%d monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d zoomies=%d zoomies_en=%d mood=%s monitors=%d fs_outputs=%s\n",
                  UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
@@ -1874,6 +1926,7 @@ HandleControlCommand(int fd, char *line)
                  WanderEnabled ? 1 : 0,
                  ZoomiesActive ? 1 : 0,
                  ZoomiesEnabled ? 1 : 0,
+                 CatMind.cfg.enabled ? MindMoodName(CatMind.mood) : "classic",
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -2287,22 +2340,32 @@ IsNekoMoveStart()
     Bool isWallScratch = (NekoState == NEKO_U_TOGI || NekoState == NEKO_D_TOGI
                           || NekoState == NEKO_L_TOGI || NekoState == NEKO_R_TOGI);
 
-    if (MinDistance > 0) {
+    int effMinDist = MinDistance + (CatMind.cfg.enabled ? CurrentMindDir.extraMinDist : 0);
+
+    if (effMinDist > 0) {
         double deadband = 2.0;
         /* Too close: wake up and run away from the cursor (unless pinned in a corner). */
-        if (LastTargetDistance < (double)MinDistance - deadband) {
+        if (LastTargetDistance < (double)effMinDist - deadband) {
             if (WouldMoveBeBlocked()) {
                 return False;
             }
             return isWallScratch ? mouseMoved : True;
         }
-        if (LastTargetDistance <= (double)MinDistance + deadband) {
+        if (LastTargetDistance <= (double)effMinDist + deadband) {
+            if (CatMind.cfg.enabled && CurrentMindDir.playOrbitDir != 0 && !WouldMoveBeBlocked()) {
+                return True;
+            }
             return False;
         }
     }
 
+    if (CatMind.cfg.enabled && (CurrentMindDir.wantAttention || CurrentMindDir.playOrbitDir != 0)
+        && !WouldMoveBeBlocked() && (NekoMoveDx != 0 || NekoMoveDy != 0)) {
+        return True;
+    }
+
     if (MaxDistance > 0 && MaxDistanceMode != MAX_DIST_OFF) {
-        double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+        double effMax = (double)(MaxDistance > effMinDist ? MaxDistance : effMinDist);
 
         if (MaxDistanceMode == MAX_DIST_COMFORT) {
             if (LastTargetDistance <= effMax) {
@@ -2483,7 +2546,8 @@ CalcDxDy()
     Length = DoubleLength > 0.0 ? sqrt(DoubleLength) : 0.0;
     LastTargetDistance = Length;
 
-    double deadband = (MinDistance > 0) ? 2.0 : 0.0;
+    int effMinDist = MinDistance + (CatMind.cfg.enabled ? CurrentMindDir.extraMinDist : 0);
+    double deadband = (effMinDist > 0) ? 2.0 : 0.0;
 
     if (ZoomiesActive) {
         double zoomSpeed = NekoSpeed * 1.6;
@@ -2617,8 +2681,11 @@ CalcDxDy()
         }
     }
 
-    if (MinDistance > 0 && Length < (double)MinDistance - deadband) {
-        /* Cursor is inside personal space: flee away from the cursor until >= MinDistance.
+    double effSpeed = NekoSpeed * (CatMind.cfg.enabled ? CurrentMindDir.speedMult : 1.0);
+    if (effSpeed < 2.0) effSpeed = 2.0;
+
+    if (effMinDist > 0 && Length < (double)effMinDist - deadband) {
+        /* Cursor is inside personal space: flee away from the cursor until >= effMinDist.
          * When the cursor sits on a screen edge or corner, push the virtual flee source
          * slightly off-screen past that edge so the user can shoo the cat inward away from
          * edges and out of corners instead of only sliding laterally. */
@@ -2657,8 +2724,8 @@ CalcDxDy()
                 uy = 0.0;
             }
         }
-        double retreat = (double)MinDistance - Length;
-        double step = (retreat <= NekoSpeed) ? retreat : NekoSpeed;
+        double retreat = (double)effMinDist - Length;
+        double step = (retreat <= effSpeed) ? retreat : effSpeed;
         NekoMoveDx = (int)round(step * ux);
         NekoMoveDy = (int)round(step * uy);
         if (NekoMoveDx == 0 && NekoMoveDy == 0) {
@@ -2668,16 +2735,32 @@ CalcDxDy()
                 NekoMoveDy = uy >= 0.0 ? 1 : -1;
             }
         }
-    } else if (Length == 0.0 || (MinDistance > 0 && Length <= (double)MinDistance + deadband)) {
+    } else if (Length == 0.0 || (effMinDist > 0 && Length <= (double)effMinDist + deadband)) {
         MoveIntent = MOVE_INTENT_IDLE;
+        if (CatMind.cfg.enabled && CurrentMindDir.playOrbitDir != 0 && Length > 10.0) {
+            /* Playful toy-wiggle orbit: dart sideways along the personal-space arc! */
+            double tx = -LargeY / Length;
+            double ty = LargeX / Length;
+            double oStep = effSpeed * 0.80;
+            NekoMoveDx = (int)round(tx * oStep * (double)CurrentMindDir.playOrbitDir);
+            NekoMoveDy = (int)round(ty * oStep * (double)CurrentMindDir.playOrbitDir);
+        } else {
+            NekoMoveDx = NekoMoveDy = 0;
+        }
+    } else if (CatMind.cfg.enabled && CurrentMindDir.stalkPause) {
+        /* Curious stalk-and-pause: freeze watchfully between cautious creeps. */
         NekoMoveDx = NekoMoveDy = 0;
     } else if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_ATTENTION
                && Length > (double)MaxDistance) {
         MoveIntent = MOVE_INTENT_IDLE;
         NekoMoveDx = NekoMoveDy = 0;
     } else if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_COMFORT) {
-        double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+        double effMax = (double)(MaxDistance > effMinDist ? MaxDistance : effMinDist);
         if (Length > effMax) {
+            MoveIntent = MOVE_INTENT_CHASING;
+        } else if (CatMind.cfg.enabled && (CurrentMindDir.wantAttention || CurrentMindDir.playOrbitDir != 0)
+                   && Length > (double)effMinDist + 45.0) {
+            /* Attention-seeking or playful wiggle draws the cat politely closer to the perimeter. */
             MoveIntent = MOVE_INTENT_CHASING;
         } else if (MoveIntent != MOVE_INTENT_CHASING) {
             MoveIntent = MOVE_INTENT_IDLE;
@@ -2685,18 +2768,18 @@ CalcDxDy()
         }
 
         if (MoveIntent == MOVE_INTENT_CHASING) {
-            double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
-            double step = (remaining <= NekoSpeed) ? remaining : NekoSpeed;
+            double remaining = Length - (double)(effMinDist > 0 ? effMinDist : 0);
+            double step = (remaining <= effSpeed) ? remaining : effSpeed;
             NekoMoveDx = (int)round((step * LargeX) / Length);
             NekoMoveDy = (int)round((step * LargeY) / Length);
         }
     } else {
         MoveIntent = MOVE_INTENT_CHASING;
-        double remaining = Length - (double)(MinDistance > 0 ? MinDistance : 0);
-        double step = NekoSpeed;
+        double remaining = Length - (double)(effMinDist > 0 ? effMinDist : 0);
+        double step = effSpeed;
 
         if (MaxDistance > 0 && MaxDistanceMode == MAX_DIST_LEASH) {
-            double effMax = (double)(MaxDistance > MinDistance ? MaxDistance : MinDistance);
+            double effMax = (double)(MaxDistance > effMinDist ? MaxDistance : effMinDist);
             if (Length > effMax) {
                 double overshoot = Length - effMax;
                 if (overshoot > step) {
@@ -2724,6 +2807,85 @@ void
 NekoThinkDraw()
 {
     long long nowUsec = MonotonicUsec();
+
+    if (CatMind.cfg.enabled) {
+        double dtSec = (LastMindUpdateUsec > 0)
+            ? (double)(nowUsec - LastMindUpdateUsec) / 1000000.0
+            : (double)IntervalTime / 1000000.0;
+        LastMindUpdateUsec = nowUsec;
+
+        int catW = BITMAP_WIDTH * ScaleFactor;
+        int catH = BITMAP_HEIGHT * ScaleFactor;
+        MindPercept perc;
+        memset(&perc, 0, sizeof(perc));
+        perc.cursorX = ExternalPointerValid ? ExternalPointerX : RawMouseX;
+        perc.cursorY = ExternalPointerValid ? ExternalPointerY : RawMouseY;
+        perc.catX = NekoX;
+        perc.catY = NekoY;
+        perc.catW = catW;
+        perc.catH = catH;
+        perc.cursorDist = LastTargetDistance;
+        perc.minDistance = MinDistance;
+        perc.maxDistance = MaxDistance;
+        perc.maxDistanceMode = MaxDistanceMode;
+        perc.isMoving = (NekoState >= NEKO_U_MOVE && NekoState <= NEKO_DR_MOVE) ? 1 : 0;
+        perc.isSleeping = (NekoState == NEKO_SLEEP) ? 1 : 0;
+        perc.isHidden = IsHidden ? 1 : 0;
+        perc.touchedCat = PendingMindTouch ? 1 : 0;
+        perc.activeWindowChanged = PendingWindowNovelty ? 1 : 0;
+        perc.nearWall = (NekoX <= DeskMinX + 12 || NekoX >= DeskMaxX - catW - 12
+                         || NekoY <= DeskMinY + 12 || NekoY >= DeskMaxY - catH - 12) ? 1 : 0;
+        perc.zoomiesAllowed = ZoomiesEnabled ? 1 : 0;
+        perc.zoomiesMinSec = ZoomiesMinSec;
+        perc.zoomiesMaxSec = ZoomiesMaxSec;
+        perc.zoomiesDurationSec = ZoomiesDurationSec;
+        perc.wanderAllowed = WanderEnabled ? 1 : 0;
+
+        PendingMindTouch = False;
+        PendingWindowNovelty = False;
+
+        CurrentMindDir = MindUpdate(&CatMind, &perc, dtSec);
+
+        if (CurrentMindDir.wantZoomies && !ZoomiesActive && !IsHidden) {
+            StartZoomies();
+        } else if (!CurrentMindDir.wantZoomies && ZoomiesActive) {
+            ZoomiesActive = False;
+            ZoomiesHasTarget = False;
+            ZoomiesPawTicksLeft = 0;
+            ScheduleNextZoomies();
+            if (!IsHidden) {
+                SetNekoState(NEKO_STOP);
+            }
+        }
+
+        if (CurrentMindDir.wantExplore && !Wandering && !ZoomiesActive && !IsHidden) {
+            Bool canStartExplore = (NekoState == NEKO_STOP || NekoState == NEKO_JARE || NekoState == NEKO_KAKI);
+            if (NekoState == NEKO_SLEEP && CurrentMindDir.wakeFromSleep) {
+                canStartExplore = True;
+            }
+            if (canStartExplore) {
+                int tx = 0, ty = 0;
+                if (PickWanderTarget(&tx, &ty)) {
+                    WanderTargetX = tx;
+                    WanderTargetY = ty;
+                    Wandering = True;
+                    SetNekoState(NEKO_AWAKE);
+                }
+            }
+        }
+    } else {
+        CurrentMindDir.speedMult = 1.0;
+        CurrentMindDir.tempoMult = 1.0;
+        CurrentMindDir.extraMinDist = 0;
+        CurrentMindDir.stalkPause = 0;
+        CurrentMindDir.playOrbitDir = 0;
+        CurrentMindDir.wantAttention = 0;
+        CurrentMindDir.wantExplore = 0;
+        CurrentMindDir.wantZoomies = 0;
+        CurrentMindDir.wantSleep = 0;
+        CurrentMindDir.wakeFromSleep = 0;
+    }
+
     if (ZoomiesActive) {
         if (IsHidden || nowUsec >= ZoomiesEndUsec) {
             ZoomiesActive = False;
@@ -2734,7 +2896,7 @@ NekoThinkDraw()
                 SetNekoState(NEKO_STOP);
             }
         }
-    } else if (ZoomiesEnabled && !IsHidden && NextZoomiesUsec > 0 && nowUsec >= NextZoomiesUsec) {
+    } else if (!CatMind.cfg.enabled && ZoomiesEnabled && !IsHidden && NextZoomiesUsec > 0 && nowUsec >= NextZoomiesUsec) {
         StartZoomies();
     }
 
@@ -2863,6 +3025,11 @@ NekoThinkDraw()
             break;
         }
         if (NekoStateCount < NEKO_KAKI_TIME) {
+            break;
+        }
+        if (CatMind.cfg.enabled && (CurrentMindDir.wantAttention || CurrentMindDir.mood == MIND_CONTENT)) {
+            /* Attention-seeking or content cats keep playfully pawing/grooming instead of nodding off. */
+            SetNekoState(NEKO_JARE);
             break;
         }
         SetNekoState(NEKO_AKUBI);
@@ -3086,6 +3253,11 @@ ProcessNeko()
         if (tickUsec >= 40000LL && stepTick < 40000LL) {
           stepTick = 40000LL;
         }
+      } else if (CatMind.cfg.enabled) {
+        stepTick = (long long)((double)tickUsec * CurrentMindDir.tempoMult);
+        if (tickUsec >= 40000LL && stepTick < 40000LL) {
+          stepTick = 40000LL;
+        }
       }
       nextTick = now + stepTick;
       if (!ProcessEvent()) {
@@ -3215,6 +3387,11 @@ char    *message[] = {
 "-zoomies-min <sec>     : Minimum seconds between zoomies (default 900).",
 "-zoomies-max <sec>     : Maximum seconds between zoomies (default 2700).",
 "-zoomies-duration <s>  : Duration of each zoomies burst in seconds (default 15).",
+"-mind                  : Enable affective cat mind simulation (default).",
+"-no-mind               : Disable affective mind (classic deterministic behavior).",
+"-mind-playfulness <%>  : Playfulness/energy trait 0-100 (default 55).",
+"-mind-boldness <%>     : Boldness trait 0-100 (low = skittish, default 55).",
+"-mind-sociability <%>  : Sociability/attention trait 0-100 (default 55).",
 "-name <name>           : set window name of neko.",
 "-towindow              : Neko chases selected window.",
 "-toname <name>         : Neko chases specified window.",
@@ -3467,6 +3644,39 @@ GetArguments(argc, argv, theDisplayName)
         exit(1);
       }
     }
+    else if (strcmp(argv[ArgCounter], "-mind") == 0) {
+      CatMind.cfg.enabled = 1;
+    }
+    else if (strcmp(argv[ArgCounter], "-no-mind") == 0) {
+      CatMind.cfg.enabled = 0;
+    }
+    else if (strcmp(argv[ArgCounter], "-mind-playfulness") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatMind.cfg.playfulness = (double)ClampInt(atoi(argv[ArgCounter]), 0, 100) / 100.0;
+      } else {
+        fprintf(stderr, "%s: -mind-playfulness option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-mind-boldness") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatMind.cfg.boldness = (double)ClampInt(atoi(argv[ArgCounter]), 0, 100) / 100.0;
+      } else {
+        fprintf(stderr, "%s: -mind-boldness option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-mind-sociability") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatMind.cfg.sociability = (double)ClampInt(atoi(argv[ArgCounter]), 0, 100) / 100.0;
+      } else {
+        fprintf(stderr, "%s: -mind-sociability option error.\n", ProgramName);
+        exit(1);
+      }
+    }
     else if (strcmp(argv[ArgCounter], "-name") == 0) {
       ArgCounter++;
       if (ArgCounter < argc) {
@@ -3588,6 +3798,7 @@ main(argc, argv)
 
   ProgramName = argv[0];
   srand((unsigned int)(time(NULL) ^ getpid()));
+  MindInit(&CatMind);
 
   argc--;
   argv++;

@@ -1,0 +1,107 @@
+#ifndef ONEKO_MIND_H
+#define ONEKO_MIND_H
+
+typedef enum {
+    MIND_NAPPING = 0,
+    MIND_CONTENT = 1,
+    MIND_CURIOUS = 2,
+    MIND_PLAYFUL = 3,
+    MIND_ATTENTION = 4,
+    MIND_NERVOUS = 5,
+    MIND_EXPLORING = 6,
+    MIND_ZOOMIES = 7
+} MindMood;
+
+typedef enum {
+    MIND_STIM_PET = 0,
+    MIND_STIM_PLAY = 1,
+    MIND_STIM_STARTLE = 2,
+    MIND_STIM_ZOOMIES = 3
+} MindStimulus;
+
+typedef struct {
+    int enabled;
+    double playfulness;   /* 0.0 .. 1.0 */
+    double boldness;      /* 0.0 .. 1.0 */
+    double sociability;   /* 0.0 .. 1.0 */
+} MindConfig;
+
+typedef struct {
+    int cursorX;
+    int cursorY;
+    int catX;
+    int catY;
+    int catW;
+    int catH;
+    double cursorDist;
+    int minDistance;
+    int maxDistance;
+    int maxDistanceMode;  /* 0=off, 1=comfort, 2=attention, 3=leash */
+    int isMoving;
+    int isSleeping;
+    int isHidden;
+    int touchedCat;
+    int activeWindowChanged;
+    int nearWall;
+    int zoomiesAllowed;
+    int zoomiesMinSec;
+    int zoomiesMaxSec;
+    int zoomiesDurationSec;
+    int wanderAllowed;
+} MindPercept;
+
+typedef struct {
+    MindMood mood;
+    double speedMult;
+    double tempoMult;
+    int extraMinDist;
+    int stalkPause;
+    int playOrbitDir;      /* -1, 0, +1 */
+    int wantAttention;
+    int wantExplore;
+    int wantZoomies;
+    int wantSleep;
+    int wakeFromSleep;
+} MindDirective;
+
+typedef struct {
+    MindConfig cfg;
+
+    /* Continuous internal drives in [0.0, 1.0] */
+    double energy;
+    double arousal;
+    double curiosity;
+    double nervousness;
+    double attentionNeed;
+    double boredom;
+    double trust;
+
+    /* Current mood & timers */
+    MindMood mood;
+    double moodElapsedSec;
+    double timeSinceZoomiesSec;
+    double timeSinceInteractionSec;
+
+    /* Short-term sensory history */
+    int havePrevCursor;
+    int prevCursorX;
+    int prevCursorY;
+    double prevCursorDist;
+    double prevVx;
+    double prevVy;
+    double wiggleScore;
+    double stalkPhaseSec;
+    int playOrbitSign;
+    double playOrbitSwitchSec;
+    double petCooldownSec;
+    char thought[128];
+} MindState;
+
+void MindInit(MindState *m);
+void MindSetConfig(MindState *m, int enabled, int playfulnessPct, int boldnessPct, int sociabilityPct);
+void MindApplyStimulus(MindState *m, MindStimulus stim);
+MindDirective MindUpdate(MindState *m, const MindPercept *p, double dtSec);
+const char *MindMoodName(MindMood mood);
+void MindFormatStatus(const MindState *m, char *buf, unsigned long bufSize);
+
+#endif /* ONEKO_MIND_H */

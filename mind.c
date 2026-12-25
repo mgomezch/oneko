@@ -1,0 +1,511 @@
+#include "mind.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static double
+Clamp01(double v)
+{
+    if (v < 0.0) return 0.0;
+    if (v > 1.0) return 1.0;
+    return v;
+}
+
+static double
+ClampD(double v, double lo, double hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+const char *
+MindMoodName(MindMood mood)
+{
+    switch (mood) {
+    case MIND_NAPPING:   return "napping";
+    case MIND_CONTENT:   return "content";
+    case MIND_CURIOUS:   return "curious";
+    case MIND_PLAYFUL:   return "playful";
+    case MIND_ATTENTION: return "attention";
+    case MIND_NERVOUS:   return "nervous";
+    case MIND_EXPLORING: return "exploring";
+    case MIND_ZOOMIES:   return "zoomies";
+    default:             return "content";
+    }
+}
+
+static void
+UpdateThoughtText(MindState *m)
+{
+    const char *msg = "Relaxing";
+    switch (m->mood) {
+    case MIND_NAPPING:
+        if (m->energy < 0.35) {
+            msg = "Fast asleep, recharging energy";
+        } else if (m->energy > 0.78) {
+            msg = "Well rested — stirring from nap";
+        } else {
+            msg = "Curled up for a cozy nap";
+        }
+        break;
+    case MIND_CONTENT:
+        if (m->trust > 0.75) {
+            msg = "Purring happily — feels right at home";
+        } else {
+            msg = "Content and grooming calmly";
+        }
+        break;
+    case MIND_CURIOUS:
+        if (m->curiosity > 0.7) {
+            msg = "Intrigued — stalking your cursor cautiously";
+        } else {
+            msg = "Curious — watching from a polite distance";
+        }
+        break;
+    case MIND_PLAYFUL:
+        if (m->wiggleScore > 0.45) {
+            msg = "Playful! Pouncing after cursor wiggles";
+        } else {
+            msg = "Excited and ready to play";
+        }
+        break;
+    case MIND_ATTENTION:
+        if (m->attentionNeed > 0.75) {
+            msg = "Demanding attention — pawing nearby!";
+        } else {
+            msg = "Hanging around hoping for interaction";
+        }
+        break;
+    case MIND_NERVOUS:
+        if (m->nervousness > 0.7) {
+            msg = "Startled! Bolting to a safe distance";
+        } else {
+            msg = "Skittish — keeping a watchful eye out";
+        }
+        break;
+    case MIND_EXPLORING:
+        msg = "Restless — patrolling the desktop";
+        break;
+    case MIND_ZOOMIES:
+        msg = "ZOOMIES! Burning off pent-up energy!";
+        break;
+    }
+    snprintf(m->thought, sizeof(m->thought), "%s", msg);
+}
+
+void
+MindInit(MindState *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->cfg.enabled = 1;
+    m->cfg.playfulness = 0.55;
+    m->cfg.boldness = 0.55;
+    m->cfg.sociability = 0.55;
+
+    m->energy = 0.65;
+    m->arousal = 0.30;
+    m->curiosity = 0.45;
+    m->nervousness = 0.08;
+    m->attentionNeed = 0.25;
+    m->boredom = 0.20;
+    m->trust = 0.55;
+
+    m->mood = MIND_CURIOUS;
+    m->playOrbitSign = 1;
+    m->timeSinceZoomiesSec = 120.0;
+    UpdateThoughtText(m);
+}
+
+void
+MindSetConfig(MindState *m, int enabled, int playfulnessPct, int boldnessPct, int sociabilityPct)
+{
+    m->cfg.enabled = enabled ? 1 : 0;
+    m->cfg.playfulness = Clamp01((double)playfulnessPct / 100.0);
+    m->cfg.boldness = Clamp01((double)boldnessPct / 100.0);
+    m->cfg.sociability = Clamp01((double)sociabilityPct / 100.0);
+}
+
+void
+MindApplyStimulus(MindState *m, MindStimulus stim)
+{
+    switch (stim) {
+    case MIND_STIM_PET:
+        m->trust = Clamp01(m->trust + 0.12);
+        m->nervousness = Clamp01(m->nervousness * 0.45 - 0.15);
+        m->attentionNeed = Clamp01(m->attentionNeed - 0.40);
+        m->boredom = Clamp01(m->boredom - 0.25);
+        m->arousal = Clamp01(m->arousal * 0.75 + 0.10);
+        m->timeSinceInteractionSec = 0.0;
+        if (m->mood != MIND_ZOOMIES) {
+            m->mood = MIND_CONTENT;
+            m->moodElapsedSec = 0.0;
+        }
+        break;
+    case MIND_STIM_PLAY:
+        m->wiggleScore = 1.0;
+        m->curiosity = Clamp01(m->curiosity + 0.35);
+        m->arousal = Clamp01(m->arousal + 0.35);
+        m->energy = Clamp01(m->energy + 0.15);
+        m->boredom = Clamp01(m->boredom - 0.35);
+        m->nervousness = Clamp01(m->nervousness * 0.65 - 0.10);
+        m->trust = Clamp01(m->trust + 0.05);
+        m->timeSinceInteractionSec = 0.0;
+        if (m->mood != MIND_ZOOMIES) {
+            m->mood = MIND_PLAYFUL;
+            m->moodElapsedSec = 0.0;
+        }
+        break;
+    case MIND_STIM_STARTLE:
+        m->nervousness = Clamp01(m->nervousness + 0.75 * (1.25 - 0.65 * m->cfg.boldness));
+        m->arousal = Clamp01(m->arousal + 0.45);
+        m->curiosity = Clamp01(m->curiosity * 0.35);
+        m->trust = Clamp01(m->trust - 0.05);
+        m->mood = MIND_NERVOUS;
+        m->moodElapsedSec = 0.0;
+        break;
+    case MIND_STIM_ZOOMIES:
+        m->energy = ClampD(m->energy, 0.85, 1.0);
+        m->arousal = ClampD(m->arousal, 0.85, 1.0);
+        m->nervousness = Clamp01(m->nervousness * 0.3);
+        m->boredom = Clamp01(m->boredom * 0.5);
+        m->mood = MIND_ZOOMIES;
+        m->moodElapsedSec = 0.0;
+        m->timeSinceZoomiesSec = 0.0;
+        break;
+    }
+    UpdateThoughtText(m);
+}
+
+static MindDirective
+DefaultDirective(MindMood mood)
+{
+    MindDirective d;
+    memset(&d, 0, sizeof(d));
+    d.mood = mood;
+    d.speedMult = 1.0;
+    d.tempoMult = 1.0;
+    return d;
+}
+
+MindDirective
+MindUpdate(MindState *m, const MindPercept *p, double dtSec)
+{
+    MindDirective dir = DefaultDirective(m->mood);
+    if (!m->cfg.enabled || p->isHidden) {
+        return dir;
+    }
+
+    double dt = ClampD(dtSec, 0.01, 0.5);
+    m->moodElapsedSec += dt;
+    m->timeSinceZoomiesSec += dt;
+    m->timeSinceInteractionSec += dt;
+    if (m->petCooldownSec > 0.0) {
+        m->petCooldownSec -= dt;
+        if (m->petCooldownSec < 0.0) m->petCooldownSec = 0.0;
+    }
+
+    double playF = 0.55 + 0.90 * m->cfg.playfulness;
+    double boldF = 0.55 + 0.90 * m->cfg.boldness;
+    double socF  = 0.55 + 0.90 * m->cfg.sociability;
+
+    /* --- 1. Sensory perception --- */
+    double speed = 0.0;
+    double approachRate = 0.0;
+    double vx = 0.0, vy = 0.0;
+    if (m->havePrevCursor) {
+        vx = (double)(p->cursorX - m->prevCursorX) / dt;
+        vy = (double)(p->cursorY - m->prevCursorY) / dt;
+        speed = hypot(vx, vy);
+        approachRate = (m->prevCursorDist - p->cursorDist) / dt;
+
+        /* Play-wiggle detection: brisk direction reversals near the cat (dangling a toy!). */
+        double prevSpeed = hypot(m->prevVx, m->prevVy);
+        double playRange = p->maxDistance > 550 ? (double)p->maxDistance : 550.0;
+        if (p->cursorDist <= playRange
+            && speed >= 140.0 && speed <= 2200.0
+            && prevSpeed >= 120.0) {
+            double dot = vx * m->prevVx + vy * m->prevVy;
+            if (dot < -0.25 * speed * prevSpeed) {
+                m->wiggleScore = Clamp01(m->wiggleScore + 0.34);
+                m->timeSinceInteractionSec = 0.0;
+            }
+        }
+    }
+    m->prevCursorX = p->cursorX;
+    m->prevCursorY = p->cursorY;
+    m->prevCursorDist = p->cursorDist;
+    m->prevVx = vx;
+    m->prevVy = vy;
+    m->havePrevCursor = 1;
+
+    /* Decay wiggle score */
+    m->wiggleScore = Clamp01(m->wiggleScore - 0.55 * dt);
+
+    /* Threat / startle appraisal */
+    double threatRange = (double)(p->minDistance > 0 ? p->minDistance + 220 : 320);
+    if (approachRate > 680.0 && p->cursorDist < threatRange) {
+        double intensity = Clamp01((approachRate - 680.0) / 1400.0);
+        double vuln = (1.30 - 0.75 * m->cfg.boldness) * (1.15 - 0.45 * m->trust);
+        if (p->nearWall) vuln *= 1.35;
+        m->nervousness = Clamp01(m->nervousness + intensity * vuln * 0.55);
+        m->arousal = Clamp01(m->arousal + intensity * 0.35);
+        m->curiosity = Clamp01(m->curiosity - intensity * 0.30);
+        if (intensity * vuln > 0.30) {
+            m->trust = Clamp01(m->trust - 0.015);
+        }
+        m->timeSinceInteractionSec = 0.0;
+    }
+
+    /* Direct touch / petting appraisal */
+    if (p->touchedCat && m->petCooldownSec <= 0.0) {
+        m->timeSinceInteractionSec = 0.0;
+        m->petCooldownSec = 0.22;
+        if (speed > 1100.0) {
+            /* Fast whip across cat -> mild playful startle */
+            double vuln = 1.2 - 0.7 * m->cfg.boldness;
+            m->nervousness = Clamp01(m->nervousness + 0.35 * vuln);
+            m->arousal = Clamp01(m->arousal + 0.35);
+        } else {
+            /* Gentle petting -> soothing & affectionate, unless overstimulated! */
+            m->trust = Clamp01(m->trust + 0.045);
+            m->nervousness = Clamp01(m->nervousness - 0.28);
+            m->attentionNeed = Clamp01(m->attentionNeed - 0.32);
+            m->boredom = Clamp01(m->boredom - 0.20);
+            if (m->arousal > 0.72 && m->energy > 0.60) {
+                /* Overstimulated cat bursts into playful energy! */
+                m->arousal = Clamp01(m->arousal + 0.18);
+            } else {
+                m->arousal = Clamp01(m->arousal - 0.12);
+            }
+        }
+    }
+
+    /* Gentle cursor movement in viewing range sparks curiosity */
+    if (speed >= 30.0 && speed <= 650.0 && p->cursorDist < 950.0 && m->nervousness < 0.45) {
+        m->curiosity = Clamp01(m->curiosity + 0.045 * dt);
+        m->arousal = Clamp01(m->arousal + 0.025 * dt);
+        m->boredom = Clamp01(m->boredom - 0.020 * dt);
+    }
+
+    /* Play wiggle boosts arousal, curiosity, trust */
+    if (m->wiggleScore > 0.35 && m->nervousness < 0.45) {
+        m->arousal = Clamp01(m->arousal + 0.18 * m->wiggleScore * dt);
+        m->curiosity = Clamp01(m->curiosity + 0.14 * m->wiggleScore * dt);
+        m->boredom = Clamp01(m->boredom - 0.20 * m->wiggleScore * dt);
+        m->attentionNeed = Clamp01(m->attentionNeed - 0.12 * m->wiggleScore * dt);
+        m->trust = Clamp01(m->trust + 0.015 * m->wiggleScore * dt);
+    }
+
+    /* Window change = novelty! */
+    if (p->activeWindowChanged && !p->isSleeping) {
+        m->curiosity = Clamp01(m->curiosity + 0.18);
+        m->arousal = Clamp01(m->arousal + 0.06);
+        m->boredom = Clamp01(m->boredom - 0.05);
+    }
+
+    /* --- 2. Homeostatic drive dynamics --- */
+    if (m->mood == MIND_ZOOMIES) {
+        double dur = p->zoomiesDurationSec > 3 ? (double)p->zoomiesDurationSec : 15.0;
+        m->energy = Clamp01(m->energy - (0.68 / dur) * dt);
+        m->boredom = Clamp01(m->boredom - 0.16 * dt);
+        m->arousal = Clamp01(m->arousal - 0.02 * dt);
+    } else if (p->isSleeping || m->mood == MIND_NAPPING) {
+        m->energy = Clamp01(m->energy + 0.016 * playF * dt);
+        m->arousal = Clamp01(m->arousal - 0.06 * dt);
+        m->curiosity = Clamp01(m->curiosity - 0.02 * dt);
+        if (m->energy > 0.75) {
+            m->boredom = Clamp01(m->boredom + 0.009 * playF * dt);
+        }
+    } else if (p->isMoving) {
+        double drain = (m->mood == MIND_PLAYFUL || m->mood == MIND_NERVOUS) ? 0.016 : 0.008;
+        m->energy = Clamp01(m->energy - drain * dt);
+        m->boredom = Clamp01(m->boredom - 0.05 * dt);
+    } else {
+        /* Awake resting */
+        m->energy = Clamp01(m->energy + 0.004 * dt);
+        if (m->timeSinceInteractionSec > 6.0) {
+            m->boredom = Clamp01(m->boredom + 0.013 * playF * dt);
+        }
+    }
+
+    /* Arousal relaxes gently toward calm baseline when unstimulated */
+    double arousalTarget = (m->mood == MIND_NAPPING) ? 0.10 : 0.24;
+    if (m->arousal > arousalTarget && m->mood != MIND_ZOOMIES) {
+        double decay = (m->mood == MIND_CONTENT) ? 0.08 : 0.035;
+        m->arousal = Clamp01(m->arousal - decay * dt);
+    }
+
+    /* Curiosity settles down once close or when nervous */
+    if (m->nervousness > 0.45) {
+        m->curiosity = Clamp01(m->curiosity - 0.18 * dt);
+    } else if (m->mood == MIND_CURIOUS && !p->isMoving) {
+        m->curiosity = Clamp01(m->curiosity - 0.04 * dt);
+    } else {
+        m->curiosity = Clamp01(m->curiosity - 0.012 * dt);
+    }
+
+    /* Nervousness decays smoothly when safe */
+    double safeFactor = (p->cursorDist >= threatRange * 0.7 || speed < 150.0) ? 1.0 : 0.35;
+    m->nervousness = Clamp01(m->nervousness - 0.065 * boldF * (0.6 + 0.6 * m->trust) * safeFactor * dt);
+
+    /* Attention need builds slowly while awake and ignored */
+    if (!p->isSleeping && m->timeSinceInteractionSec > 10.0) {
+        m->attentionNeed = Clamp01(m->attentionNeed + 0.0065 * socF * dt);
+    } else if (m->mood == MIND_CONTENT || m->mood == MIND_PLAYFUL) {
+        m->attentionNeed = Clamp01(m->attentionNeed - 0.04 * dt);
+    }
+
+    /* Trust slowly drifts toward a gentle baseline over long stretches */
+    double trustBaseline = 0.45 + 0.25 * m->cfg.boldness;
+    m->trust = Clamp01(m->trust + (trustBaseline - m->trust) * 0.002 * dt);
+
+    /* --- 3. Mood appraisal & selection with hysteresis --- */
+    MindMood nextMood = m->mood;
+
+    /* High-priority overrides */
+    if (m->mood == MIND_ZOOMIES) {
+        double maxDur = p->zoomiesDurationSec > 2 ? (double)p->zoomiesDurationSec : 15.0;
+        if (m->energy <= 0.16 || m->moodElapsedSec >= maxDur) {
+            nextMood = MIND_NAPPING;
+            m->timeSinceZoomiesSec = 0.0;
+        }
+    } else if (m->nervousness >= 0.58) {
+        nextMood = MIND_NERVOUS;
+    } else {
+        /* Emergent hydraulic zoomies check */
+        double minCooldown = p->zoomiesMinSec > 10 ? (double)p->zoomiesMinSec * 0.55 : (double)p->zoomiesMinSec;
+        double zoomPressure = m->energy * (0.55 * m->boredom + 0.45 * m->arousal) * playF;
+        if (p->zoomiesAllowed
+            && m->timeSinceZoomiesSec >= minCooldown
+            && m->energy >= 0.72
+            && m->nervousness < 0.40
+            && zoomPressure >= 0.52) {
+            nextMood = MIND_ZOOMIES;
+            m->timeSinceZoomiesSec = 0.0;
+        } else if (m->moodElapsedSec >= 2.6
+                   || (m->mood == MIND_NERVOUS && m->nervousness < 0.22)
+                   || (m->mood == MIND_NAPPING && m->wiggleScore > 0.55)) {
+            /* Score candidate moods */
+            double scores[8];
+            scores[MIND_NAPPING]   = (1.0 - m->energy) * 0.85 + (1.0 - m->arousal) * 0.35 - m->wiggleScore * 0.6;
+            scores[MIND_CONTENT]   = m->trust * 0.45 + (1.0 - m->arousal) * 0.35 + (1.0 - m->boredom) * 0.25 - m->nervousness * 0.6;
+            scores[MIND_CURIOUS]   = m->curiosity * 0.90 + m->energy * 0.20 - m->nervousness * 0.55;
+            scores[MIND_PLAYFUL]   = (m->wiggleScore * 0.70 + m->arousal * 0.45 + m->energy * 0.35) * playF - m->nervousness * 0.65;
+            scores[MIND_ATTENTION] = m->attentionNeed * 0.85 * socF + m->trust * 0.25 - m->nervousness * 0.60 - (1.0 - m->energy) * 0.35;
+            scores[MIND_NERVOUS]   = m->nervousness * 1.25;
+            scores[MIND_EXPLORING] = p->wanderAllowed
+                ? (m->boredom * 0.75 + m->energy * 0.35 - m->nervousness * 0.45)
+                : -1.0;
+            scores[MIND_ZOOMIES]   = -1.0; /* handled by hydraulic gate above */
+
+            /* Hysteresis bonus so moods feel cohesive rather than jittery */
+            if (m->mood >= 0 && m->mood < 8) {
+                scores[m->mood] += 0.14;
+            }
+
+            MindMood best = m->mood;
+            double bestScore = -999.0;
+            for (int i = 0; i < 8; i++) {
+                if (scores[i] > bestScore) {
+                    bestScore = scores[i];
+                    best = (MindMood)i;
+                }
+            }
+            nextMood = best;
+        }
+    }
+
+    if (nextMood != m->mood) {
+        m->mood = nextMood;
+        m->moodElapsedSec = 0.0;
+        m->stalkPhaseSec = 0.0;
+    }
+
+    /* --- 4. Translate mood into motion & animation directives --- */
+    dir = DefaultDirective(m->mood);
+    switch (m->mood) {
+    case MIND_NAPPING:
+        dir.speedMult = 0.80;
+        dir.tempoMult = 1.15;
+        dir.wantSleep = 1;
+        break;
+    case MIND_CONTENT:
+        dir.speedMult = 0.85;
+        dir.tempoMult = 1.10;
+        break;
+    case MIND_CURIOUS:
+        /* Stalk-and-pause cadence: creep for ~1.1s, pause watchfully for ~0.65s */
+        m->stalkPhaseSec += dt;
+        if (m->stalkPhaseSec > 1.75) {
+            m->stalkPhaseSec -= 1.75;
+        }
+        dir.speedMult = 0.60;
+        dir.tempoMult = 1.05;
+        dir.stalkPause = (m->stalkPhaseSec > 1.10) ? 1 : 0;
+        break;
+    case MIND_PLAYFUL:
+        m->playOrbitSwitchSec += dt;
+        if (m->playOrbitSwitchSec > 1.4) {
+            m->playOrbitSwitchSec = 0.0;
+            m->playOrbitSign = -m->playOrbitSign;
+        }
+        dir.speedMult = 1.25;
+        dir.tempoMult = 0.84;
+        if (m->wiggleScore > 0.35) {
+            dir.playOrbitDir = m->playOrbitSign;
+        }
+        dir.wakeFromSleep = (m->wiggleScore > 0.55) ? 1 : 0;
+        break;
+    case MIND_ATTENTION:
+        dir.speedMult = 0.95;
+        dir.tempoMult = 0.95;
+        dir.wantAttention = 1;
+        break;
+    case MIND_NERVOUS:
+        dir.speedMult = 1.48;
+        dir.tempoMult = 0.76;
+        dir.extraMinDist = (int)round(120.0 + 180.0 * m->nervousness);
+        dir.wakeFromSleep = (m->nervousness > 0.65) ? 1 : 0;
+        break;
+    case MIND_EXPLORING:
+        dir.speedMult = 0.78;
+        dir.tempoMult = 1.0;
+        dir.wantExplore = 1;
+        dir.wakeFromSleep = (m->energy > 0.78 && m->boredom > 0.45) ? 1 : 0;
+        break;
+    case MIND_ZOOMIES:
+        dir.speedMult = 1.65;
+        dir.tempoMult = 0.66;
+        dir.wantZoomies = 1;
+        dir.wakeFromSleep = 1;
+        break;
+    }
+
+    UpdateThoughtText(m);
+    return dir;
+}
+
+void
+MindFormatStatus(const MindState *m, char *buf, unsigned long bufSize)
+{
+    snprintf(buf, bufSize,
+             "enabled=%d mood=%s energy=%.2f arousal=%.2f curiosity=%.2f "
+             "nervousness=%.2f attention=%.2f boredom=%.2f trust=%.2f "
+             "play=%.2f bold=%.2f social=%.2f thought=%s\n",
+             m->cfg.enabled,
+             MindMoodName(m->mood),
+             m->energy,
+             m->arousal,
+             m->curiosity,
+             m->nervousness,
+             m->attentionNeed,
+             m->boredom,
+             m->trust,
+             m->cfg.playfulness,
+             m->cfg.boldness,
+             m->cfg.sociability,
+             m->thought);
+}

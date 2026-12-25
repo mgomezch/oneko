@@ -56,6 +56,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -89,6 +90,36 @@ COLOR_PRESETS = [
     ("Terminal", "#14532d", "#4ade80"),
 ]
 
+MIND_PRESETS = [
+    ("Balanced", 55, 55, 55, "A bit of everything: curious, playful, and moderately bold."),
+    ("Shy & skittish", 45, 15, 35, "Startles easily, keeps extra distance, warms up slowly."),
+    ("Chaos gremlin", 95, 85, 65, "High-energy mischief, frequent zoomies, fearless play."),
+    ("Clingy cuddlebug", 60, 75, 95, "Craves attention, trusts quickly, loves lingering nearby."),
+    ("Aloof observer", 30, 70, 20, "Independent and calm; watches quietly and strolls on its own terms."),
+]
+
+MIND_DRIVE_SPECS = [
+    ("energy", "Energy"),
+    ("arousal", "Arousal"),
+    ("curiosity", "Curiosity"),
+    ("nervousness", "Nervousness"),
+    ("attention", "Attention need"),
+    ("boredom", "Boredom"),
+    ("trust", "Trust"),
+]
+
+MIND_MOOD_LABELS = {
+    "napping": "Napping",
+    "content": "Content",
+    "curious": "Curious",
+    "playful": "Playful",
+    "attention": "Seeking attention",
+    "nervous": "Nervous",
+    "exploring": "Exploring",
+    "zoomies": "Zoomies!",
+    "classic": "Classic (mind off)",
+}
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "character": "neko",
     "scale": 2,
@@ -112,6 +143,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "zoomies_min_min": 15,
     "zoomies_max_min": 45,
     "zoomies_duration_sec": 15,
+    "mind_enabled": True,
+    "mind_playfulness": 55,
+    "mind_boldness": 55,
+    "mind_sociability": 55,
     "offset_x": 0,
     "offset_y": 0,
     "follow_mode": "cursor",  # "cursor" | "focus" | "window_name"
@@ -152,6 +187,50 @@ def compute_translucency_percent(distance: float, cfg: Dict[str, Any]) -> float:
     su = 1.0 / (1.0 + math.exp(-k * (u - 0.5)))
     norm = (su - s0) / (s1 - s0)
     return t_max + (t_base - t_max) * norm
+
+
+def parse_mind_status(line: str) -> Optional[Dict[str, Any]]:
+    """Parse a MIND_STATUS telemetry line from oneko into structured fields."""
+    text = (line or "").strip()
+    if not text or "=" not in text:
+        return None
+    thought = ""
+    if " thought=" in text:
+        prefix, thought = text.split(" thought=", 1)
+    elif text.startswith("thought="):
+        prefix, thought = "", text[len("thought=") :]
+    else:
+        prefix = text
+
+    parsed: Dict[str, Any] = {"thought": thought.strip()}
+    float_keys = {
+        "energy",
+        "arousal",
+        "curiosity",
+        "nervousness",
+        "attention",
+        "boredom",
+        "trust",
+        "play",
+        "bold",
+        "social",
+    }
+    for token in prefix.split():
+        if "=" not in token:
+            continue
+        k, v = token.split("=", 1)
+        if k == "enabled":
+            parsed[k] = v == "1"
+        elif k in float_keys:
+            try:
+                parsed[k] = max(0.0, min(1.0, float(v)))
+            except ValueError:
+                parsed[k] = 0.0
+        else:
+            parsed[k] = v
+    if "mood" not in parsed:
+        return None
+    return parsed
 
 SNOOZE_PRESETS = [
     ("5 minutes", 5),
@@ -296,6 +375,10 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["zoomies_min_min"] = max(1, min(1440, int(out["zoomies_min_min"])))
     out["zoomies_max_min"] = max(out["zoomies_min_min"], min(1440, int(out["zoomies_max_min"])))
     out["zoomies_duration_sec"] = max(3, min(300, int(out["zoomies_duration_sec"])))
+    out["mind_enabled"] = bool(out["mind_enabled"])
+    out["mind_playfulness"] = max(0, min(100, int(out["mind_playfulness"])))
+    out["mind_boldness"] = max(0, min(100, int(out["mind_boldness"])))
+    out["mind_sociability"] = max(0, min(100, int(out["mind_sociability"])))
     out["offset_x"] = max(-500, min(500, int(out["offset_x"])))
     out["offset_y"] = max(-500, min(500, int(out["offset_y"])))
     if out["follow_mode"] not in ("cursor", "focus", "window_name"):
@@ -399,6 +482,20 @@ def build_oneko_args(
         )
     else:
         args.append("-no-zoomies")
+    if cfg["mind_enabled"]:
+        args.extend(
+            [
+                "-mind",
+                "-mind-playfulness",
+                str(int(cfg["mind_playfulness"])),
+                "-mind-boldness",
+                str(int(cfg["mind_boldness"])),
+                "-mind-sociability",
+                str(int(cfg["mind_sociability"])),
+            ]
+        )
+    else:
+        args.append("-no-mind")
     if cfg["nocursor"]:
         args.append("-nocursor")
     if cfg["translucency_enabled"]:
@@ -474,6 +571,14 @@ class OnekoDBusObject(QObject):
     @pyqtSlot()
     def TriggerZoomies(self) -> None:
         self._controller.trigger_zoomies()
+
+    @pyqtSlot(str)
+    def SendMindStimulus(self, stimulus: str) -> None:
+        self._controller.send_mind_stimulus(stimulus)
+
+    @pyqtSlot(result=str)
+    def GetMindStatus(self) -> str:
+        return self._controller.query_mind_status_raw()
 
     @pyqtSlot(result=str)
     def GetStatus(self) -> str:
@@ -737,8 +842,36 @@ class OnekoController(QObject):
         self._send_translucency_config(self.config)
         self._send_wander_config(self.config)
         self._send_zoomies_config(self.config)
+        self._send_mind_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def _send_mind_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"MIND_CONFIG "
+            f"{1 if cfg['mind_enabled'] else 0} "
+            f"{int(cfg['mind_playfulness'])} "
+            f"{int(cfg['mind_boldness'])} "
+            f"{int(cfg['mind_sociability'])}"
+        )
+
+    def send_mind_stimulus(self, stimulus: str) -> None:
+        stim = str(stimulus).strip().lower()
+        if stim not in ("pet", "play", "startle", "zoomies"):
+            return
+        if self.manual_hidden and stim in ("pet", "play", "zoomies"):
+            self.cancel_snooze()
+        self._send_command(f"MIND_STIMULUS {stim}")
+        self.state_changed.emit()
+
+    def query_mind_status_raw(self) -> str:
+        return self._send_command("MIND_STATUS") or ""
+
+    def query_mind_status(self) -> Optional[Dict[str, Any]]:
+        raw = self._send_command("MIND_STATUS")
+        if not raw:
+            return None
+        return parse_mind_status(raw)
 
     def _send_zoomies_config(self, cfg: Dict[str, Any]) -> None:
         self._send_command(
@@ -862,44 +995,9 @@ class OnekoController(QObject):
         self._send_translucency_config(self.config)
         self._send_wander_config(self.config)
         self._send_zoomies_config(self.config)
+        self._send_mind_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
-
-    def _send_zoomies_config(self, cfg: Dict[str, Any]) -> None:
-        self._send_command(
-            f"ZOOMIES_CONFIG "
-            f"{1 if cfg['zoomies_enabled'] else 0} "
-            f"{int(cfg['zoomies_min_min']) * 60} "
-            f"{int(cfg['zoomies_max_min']) * 60} "
-            f"{int(cfg['zoomies_duration_sec'])}"
-        )
-
-    def trigger_zoomies(self) -> None:
-        if self.manual_hidden:
-            self.cancel_snooze()
-        self._send_command("TRIGGER_ZOOMIES")
-        self.state_changed.emit()
-
-    def _send_wander_config(self, cfg: Dict[str, Any]) -> None:
-        self._send_command(
-            f"WANDER_CONFIG "
-            f"{1 if cfg['wander_enabled'] else 0} "
-            f"{int(cfg['wander_min_sec'])} "
-            f"{int(cfg['wander_max_sec'])} "
-            f"{int(cfg['wander_radius'])}"
-        )
-
-    def _send_translucency_config(self, cfg: Dict[str, Any]) -> None:
-        self._send_command(
-            f"TRANSLUCENCY_CONFIG "
-            f"{1 if cfg['translucency_enabled'] else 0} "
-            f"{int(cfg['base_translucency'])} "
-            f"{1 if cfg['close_translucency_enabled'] else 0} "
-            f"{int(cfg['max_translucency'])} "
-            f"{int(cfg['close_range'])} "
-            f"{1 if cfg['fade_start_enabled'] else 0} "
-            f"{int(cfg['fade_start_range'])}"
-        )
 
     def toggle_manual_hidden(self) -> None:
         self.set_manual_hidden(not self.manual_hidden)
@@ -932,6 +1030,10 @@ class OnekoController(QObject):
             "zoomies_min_min",
             "zoomies_max_min",
             "zoomies_duration_sec",
+            "mind_enabled",
+            "mind_playfulness",
+            "mind_boldness",
+            "mind_sociability",
             "snooze_until",
         }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
@@ -952,6 +1054,7 @@ class OnekoController(QObject):
             self._send_translucency_config(clean)
             self._send_wander_config(clean)
             self._send_zoomies_config(clean)
+            self._send_mind_config(clean)
             self.state_changed.emit()
         else:
             self.restart_child()
@@ -1218,6 +1321,19 @@ class SettingsDialog(QDialog):
         controller.state_changed.connect(self._refresh_status)
         self._refresh_status()
 
+        self._mind_poll_timer = QTimer(self)
+        self._mind_poll_timer.setInterval(350)
+        self._mind_poll_timer.timeout.connect(self._refresh_mind_telemetry)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh_mind_telemetry()
+        self._mind_poll_timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._mind_poll_timer.stop()
+        super().hideEvent(event)
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -1251,6 +1367,7 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._build_appearance_tab(), "Appearance")
         tabs.addTab(self._build_translucency_tab(), "Translucency")
         tabs.addTab(self._build_behavior_tab(), "Behavior")
+        tabs.addTab(self._build_mind_tab(), "Mind")
         tabs.addTab(self._build_fullscreen_tab(), "Window && fullscreen")
         root.addWidget(tabs)
 
@@ -1640,6 +1757,134 @@ class SettingsDialog(QDialog):
         scroll.setWidget(page)
         return scroll
 
+    def _build_mind_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+
+        self._mind_enabled_check = QCheckBox(
+            "Enable affective cat mind (emergent curiosity, playfulness, nervousness, attention & zoomies)"
+        )
+        self._mind_enabled_check.toggled.connect(self._on_mind_ui_changed)
+        layout.addWidget(self._mind_enabled_check)
+
+        # Personality traits + presets
+        trait_group = QGroupBox("Personality")
+        trait_form = QFormLayout(trait_group)
+        trait_form.setSpacing(8)
+
+        presets_box = QWidget()
+        presets_grid = QGridLayout(presets_box)
+        presets_grid.setContentsMargins(0, 0, 0, 0)
+        presets_grid.setSpacing(6)
+        self._mind_preset_btns: List[QPushButton] = []
+        for idx, (label, play, bold, social, tip) in enumerate(MIND_PRESETS):
+            btn = QPushButton(label)
+            btn.setToolTip(f"{tip}\nPlayfulness {play}%, Boldness {bold}%, Sociability {social}%")
+            btn.clicked.connect(
+                lambda _c=False, p=play, b=bold, s=social: self._apply_mind_preset(p, b, s)
+            )
+            presets_grid.addWidget(btn, idx // 3, idx % 3)
+            self._mind_preset_btns.append(btn)
+        trait_form.addRow("Presets:", presets_box)
+
+        self._mind_trait_sliders: Dict[str, QSlider] = {}
+        self._mind_trait_spins: Dict[str, QSpinBox] = {}
+        trait_rows = [
+            (
+                "play",
+                "Playfulness:",
+                "Boosts cursor-wiggle chasing, playful darting, and hydraulic zoomies buildup.",
+            ),
+            (
+                "bold",
+                "Boldness:",
+                "Resists startling from fast cursor lunges and calms down faster when nervous.",
+            ),
+            (
+                "social",
+                "Sociability:",
+                "Builds desire for attention/interaction and warms up trust faster.",
+            ),
+        ]
+        for key, label, tip in trait_rows:
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 100)
+            slider.setToolTip(tip)
+            spin = QSpinBox()
+            spin.setRange(0, 100)
+            spin.setSuffix("%")
+            spin.setToolTip(tip)
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(
+                lambda val, k=key: self._on_mind_trait_spin_changed(k, val)
+            )
+            rl.addWidget(slider, 1)
+            rl.addWidget(spin)
+            trait_form.addRow(label, row)
+            self._mind_trait_sliders[key] = slider
+            self._mind_trait_spins[key] = spin
+
+        layout.addWidget(trait_group)
+
+        # Live telemetry inspector
+        live_group = QGroupBox("Live mind state")
+        live_layout = QVBoxLayout(live_group)
+        live_layout.setSpacing(6)
+
+        mood_row = QHBoxLayout()
+        self._mind_mood_label = QLabel("Mood: —")
+        self._mind_mood_label.setStyleSheet("font-weight: 600; font-size: 13px;")
+        self._mind_thought_label = QLabel("Waiting for telemetry…")
+        self._mind_thought_label.setStyleSheet("color: palette(placeholderText); font-style: italic;")
+        self._mind_thought_label.setWordWrap(True)
+        mood_row.addWidget(self._mind_mood_label)
+        mood_row.addSpacing(10)
+        mood_row.addWidget(self._mind_thought_label, 1)
+        live_layout.addLayout(mood_row)
+
+        bars_form = QFormLayout()
+        bars_form.setSpacing(4)
+        self._mind_drive_bars: Dict[str, QProgressBar] = {}
+        for key, label in MIND_DRIVE_SPECS:
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(True)
+            bar.setFormat("%p%")
+            bar.setFixedHeight(16)
+            bars_form.addRow(f"{label}:", bar)
+            self._mind_drive_bars[key] = bar
+        live_layout.addLayout(bars_form)
+
+        stim_row = QHBoxLayout()
+        stim_row.setSpacing(6)
+        self._mind_stim_btns: List[QPushButton] = []
+        for label, stim, tip in (
+            ("Pet", "pet", "Gentle reassurance: calms nervousness, builds trust, feels content."),
+            ("Dangle toy", "play", "Sparks excitement and playful darting."),
+            ("Startle", "startle", "Sudden spook: spikes nervousness and cautious recoil."),
+            ("Zoomies!", "zoomies", "Unleashes an energetic zoomies burst immediately."),
+        ):
+            btn = QPushButton(label)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _c=False, s=stim: self._on_mind_stimulus(s))
+            stim_row.addWidget(btn)
+            self._mind_stim_btns.append(btn)
+        live_layout.addLayout(stim_row)
+
+        layout.addWidget(live_group)
+        layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(page)
+        return scroll
+
     def _build_fullscreen_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -1794,6 +2039,47 @@ class SettingsDialog(QDialog):
         self._controller.apply_config(self.collect_config())
         self._controller.trigger_zoomies()
 
+    def _on_mind_ui_changed(self) -> None:
+        en = self._mind_enabled_check.isChecked()
+        for btn in self._mind_preset_btns:
+            btn.setEnabled(en)
+        for key in ("play", "bold", "social"):
+            self._mind_trait_sliders[key].setEnabled(en)
+            self._mind_trait_spins[key].setEnabled(en)
+
+    def _on_mind_trait_spin_changed(self, key: str, value: int) -> None:
+        slider = self._mind_trait_sliders[key]
+        if slider.value() != value:
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+
+    def _apply_mind_preset(self, play: int, bold: int, social: int) -> None:
+        self._mind_trait_spins["play"].setValue(play)
+        self._mind_trait_spins["bold"].setValue(bold)
+        self._mind_trait_spins["social"].setValue(social)
+
+    def _on_mind_stimulus(self, stimulus: str) -> None:
+        self._controller.send_mind_stimulus(stimulus)
+        QTimer.singleShot(80, self._refresh_mind_telemetry)
+
+    def _refresh_mind_telemetry(self) -> None:
+        data = self._controller.query_mind_status()
+        if not data:
+            self._mind_mood_label.setText("Mood: unavailable")
+            self._mind_thought_label.setText("Oneko is stopped or unreachable.")
+            for bar in self._mind_drive_bars.values():
+                bar.setValue(0)
+            return
+        mood_key = str(data.get("mood", "classic"))
+        mood_label = MIND_MOOD_LABELS.get(mood_key, mood_key.capitalize())
+        self._mind_mood_label.setText(f"Mood: {mood_label}")
+        thought = str(data.get("thought", "")) or "—"
+        self._mind_thought_label.setText(thought)
+        for key, bar in self._mind_drive_bars.items():
+            val = int(round(float(data.get(key, 0.0)) * 100.0))
+            bar.setValue(max(0, min(100, val)))
+
     def load_from_config(self, cfg: Dict[str, Any]) -> None:
         idx = self._char_combo.findData(cfg["character"])
         self._char_combo.setCurrentIndex(max(0, idx))
@@ -1835,6 +2121,14 @@ class SettingsDialog(QDialog):
         self._zoomies_max_spin.blockSignals(False)
         self._zoomies_dur_spin.setValue(int(cfg["zoomies_duration_sec"]))
         self._on_zoomies_ui_changed()
+        self._mind_enabled_check.setChecked(bool(cfg["mind_enabled"]))
+        self._mind_trait_spins["play"].setValue(int(cfg["mind_playfulness"]))
+        self._mind_trait_sliders["play"].setValue(int(cfg["mind_playfulness"]))
+        self._mind_trait_spins["bold"].setValue(int(cfg["mind_boldness"]))
+        self._mind_trait_sliders["bold"].setValue(int(cfg["mind_boldness"]))
+        self._mind_trait_spins["social"].setValue(int(cfg["mind_sociability"]))
+        self._mind_trait_sliders["social"].setValue(int(cfg["mind_sociability"]))
+        self._on_mind_ui_changed()
         self._offset_x_spin.setValue(int(cfg["offset_x"]))
         self._offset_y_spin.setValue(int(cfg["offset_y"]))
 
@@ -1891,6 +2185,10 @@ class SettingsDialog(QDialog):
                 "zoomies_min_min": self._zoomies_min_spin.value(),
                 "zoomies_max_min": self._zoomies_max_spin.value(),
                 "zoomies_duration_sec": self._zoomies_dur_spin.value(),
+                "mind_enabled": self._mind_enabled_check.isChecked(),
+                "mind_playfulness": self._mind_trait_spins["play"].value(),
+                "mind_boldness": self._mind_trait_spins["bold"].value(),
+                "mind_sociability": self._mind_trait_spins["social"].value(),
                 "offset_x": self._offset_x_spin.value(),
                 "offset_y": self._offset_y_spin.value(),
                 "follow_mode": self._follow_combo.currentData(),
@@ -2073,9 +2371,25 @@ class OnekoTrayApp(QObject):
         )
         self._menu.addAction(self._translucent_action)
 
-        self._zoomies_trigger_action = QAction("Trigger zoomies!", self._menu)
-        self._zoomies_trigger_action.triggered.connect(self._controller.trigger_zoomies)
-        self._menu.addAction(self._zoomies_trigger_action)
+        self._mind_action = QAction("Affective mind", self._menu)
+        self._mind_action.setCheckable(True)
+        self._mind_action.triggered.connect(
+            lambda checked: self._quick_set("mind_enabled", bool(checked))
+        )
+        self._menu.addAction(self._mind_action)
+
+        interact_menu = self._menu.addMenu("Interact")
+        for label, stim in (
+            ("Pet", "pet"),
+            ("Dangle toy", "play"),
+            ("Startle", "startle"),
+            ("Trigger zoomies!", "zoomies"),
+        ):
+            act = QAction(label, interact_menu)
+            act.triggered.connect(
+                lambda _c=False, s=stim: self._controller.send_mind_stimulus(s)
+            )
+            interact_menu.addAction(act)
 
         self._menu.addSeparator()
 
@@ -2186,6 +2500,10 @@ class OnekoTrayApp(QObject):
         self._translucent_action.blockSignals(True)
         self._translucent_action.setChecked(bool(cfg["translucency_enabled"]))
         self._translucent_action.blockSignals(False)
+
+        self._mind_action.blockSignals(True)
+        self._mind_action.setChecked(bool(cfg["mind_enabled"]))
+        self._mind_action.blockSignals(False)
 
         act = self._char_actions.get(str(cfg["character"]))
         if act is not None:
