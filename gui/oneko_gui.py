@@ -147,6 +147,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mind_playfulness": 55,
     "mind_boldness": 55,
     "mind_sociability": 55,
+    "toys_enabled": True,
+    "toys_min_min": 4,
+    "toys_max_min": 12,
+    "toys_duration_sec": 90,
     "offset_x": 0,
     "offset_y": 0,
     "follow_mode": "cursor",  # "cursor" | "focus" | "window_name"
@@ -379,6 +383,10 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["mind_playfulness"] = max(0, min(100, int(out["mind_playfulness"])))
     out["mind_boldness"] = max(0, min(100, int(out["mind_boldness"])))
     out["mind_sociability"] = max(0, min(100, int(out["mind_sociability"])))
+    out["toys_enabled"] = bool(out["toys_enabled"])
+    out["toys_min_min"] = max(1, min(1440, int(out["toys_min_min"])))
+    out["toys_max_min"] = max(out["toys_min_min"], min(1440, int(out["toys_max_min"])))
+    out["toys_duration_sec"] = max(10, min(3600, int(out["toys_duration_sec"])))
     out["offset_x"] = max(-500, min(500, int(out["offset_x"])))
     out["offset_y"] = max(-500, min(500, int(out["offset_y"])))
     if out["follow_mode"] not in ("cursor", "focus", "window_name"):
@@ -496,6 +504,20 @@ def build_oneko_args(
         )
     else:
         args.append("-no-mind")
+    if cfg["toys_enabled"]:
+        args.extend(
+            [
+                "-toys",
+                "-toys-min",
+                str(int(cfg["toys_min_min"]) * 60),
+                "-toys-max",
+                str(int(cfg["toys_max_min"]) * 60),
+                "-toys-duration",
+                str(int(cfg["toys_duration_sec"])),
+            ]
+        )
+    else:
+        args.append("-no-toys")
     if cfg["nocursor"]:
         args.append("-nocursor")
     if cfg["translucency_enabled"]:
@@ -579,6 +601,18 @@ class OnekoDBusObject(QObject):
     @pyqtSlot(result=str)
     def GetMindStatus(self) -> str:
         return self._controller.query_mind_status_raw()
+
+    @pyqtSlot(str)
+    def SpawnToy(self, toy_type: str) -> None:
+        self._controller.spawn_toy(toy_type)
+
+    @pyqtSlot()
+    def ClearToy(self) -> None:
+        self._controller.clear_toy()
+
+    @pyqtSlot(result=str)
+    def GetToyStatus(self) -> str:
+        return self._controller.query_toy_status_raw()
 
     @pyqtSlot(result=str)
     def GetStatus(self) -> str:
@@ -843,8 +877,35 @@ class OnekoController(QObject):
         self._send_wander_config(self.config)
         self._send_zoomies_config(self.config)
         self._send_mind_config(self.config)
+        self._send_toy_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
+
+    def _send_toy_config(self, cfg: Dict[str, Any]) -> None:
+        self._send_command(
+            f"TOY_CONFIG "
+            f"{1 if cfg['toys_enabled'] else 0} "
+            f"{int(cfg['toys_min_min']) * 60} "
+            f"{int(cfg['toys_max_min']) * 60} "
+            f"{int(cfg['toys_duration_sec'])}"
+        )
+
+    def spawn_toy(self, toy_type: str = "") -> None:
+        if self.manual_hidden:
+            self.cancel_snooze()
+        tt = str(toy_type).strip().lower()
+        if tt in ("ball", "yarn", "mouse"):
+            self._send_command(f"SPAWN_TOY {tt}")
+        else:
+            self._send_command("SPAWN_TOY")
+        self.state_changed.emit()
+
+    def clear_toy(self) -> None:
+        self._send_command("CLEAR_TOY")
+        self.state_changed.emit()
+
+    def query_toy_status_raw(self) -> str:
+        return self._send_command("TOY_STATUS") or ""
 
     def _send_mind_config(self, cfg: Dict[str, Any]) -> None:
         self._send_command(
@@ -996,6 +1057,7 @@ class OnekoController(QObject):
         self._send_wander_config(self.config)
         self._send_zoomies_config(self.config)
         self._send_mind_config(self.config)
+        self._send_toy_config(self.config)
         self._send_command("HIDE" if self.manual_hidden else "SHOW")
         self.state_changed.emit()
 
@@ -1034,6 +1096,10 @@ class OnekoController(QObject):
             "mind_playfulness",
             "mind_boldness",
             "mind_sociability",
+            "toys_enabled",
+            "toys_min_min",
+            "toys_max_min",
+            "toys_duration_sec",
             "snooze_until",
         }
         changed_keys = {k for k in clean if clean.get(k) != old.get(k)}
@@ -1055,6 +1121,7 @@ class OnekoController(QObject):
             self._send_wander_config(clean)
             self._send_zoomies_config(clean)
             self._send_mind_config(clean)
+            self._send_toy_config(clean)
             self.state_changed.emit()
         else:
             self.restart_child()
@@ -1749,6 +1816,67 @@ class SettingsDialog(QDialog):
         zoomies_form.addRow("Duration:", z_dur_row)
 
         layout.addWidget(zoomies_group)
+
+        # Interactive physics toys
+        toys_group = QGroupBox("Toys")
+        toys_form = QFormLayout(toys_group)
+        toys_form.setSpacing(8)
+
+        self._toys_check = QCheckBox(
+            "Occasionally find interactive toys (bouncing ball, yarn, toy mouse)"
+        )
+        self._toys_check.toggled.connect(self._on_toys_ui_changed)
+        toys_form.addRow("", self._toys_check)
+
+        t_int_row = QWidget()
+        t_int_layout = QHBoxLayout(t_int_row)
+        t_int_layout.setContentsMargins(0, 0, 0, 0)
+        self._toys_min_spin = QSpinBox()
+        self._toys_min_spin.setRange(1, 1440)
+        self._toys_min_spin.setSingleStep(1)
+        self._toys_min_spin.setSuffix(" min")
+        self._toys_min_spin.valueChanged.connect(self._on_toys_min_changed)
+
+        self._toys_max_spin = QSpinBox()
+        self._toys_max_spin.setRange(1, 1440)
+        self._toys_max_spin.setSingleStep(2)
+        self._toys_max_spin.setSuffix(" min")
+        self._toys_max_spin.valueChanged.connect(self._on_toys_max_changed)
+
+        t_int_layout.addWidget(QLabel("Every"))
+        t_int_layout.addWidget(self._toys_min_spin)
+        t_int_layout.addWidget(QLabel("to"))
+        t_int_layout.addWidget(self._toys_max_spin)
+        t_int_layout.addStretch(1)
+        toys_form.addRow("Find interval:", t_int_row)
+
+        t_dur_row = QWidget()
+        t_dur_layout = QHBoxLayout(t_dur_row)
+        t_dur_layout.setContentsMargins(0, 0, 0, 0)
+        self._toys_dur_spin = QSpinBox()
+        self._toys_dur_spin.setRange(10, 3600)
+        self._toys_dur_spin.setSingleStep(15)
+        self._toys_dur_spin.setSuffix(" s")
+
+        toss_toy_btn = QPushButton("Toss a toy")
+        toss_toy_btn.clicked.connect(self._on_toss_toy_now)
+        clear_toy_btn = QPushButton("Clear")
+        clear_toy_btn.clicked.connect(self._controller.clear_toy)
+
+        t_dur_layout.addWidget(self._toys_dur_spin)
+        t_dur_layout.addStretch(1)
+        t_dur_layout.addWidget(toss_toy_btn)
+        t_dur_layout.addWidget(clear_toy_btn)
+        toys_form.addRow("Linger time:", t_dur_row)
+
+        toys_hint = QLabel(
+            "Flick toys with your cursor to launch them across the screen; the cat bats and chases them depending on its mood."
+        )
+        toys_hint.setWordWrap(True)
+        toys_hint.setStyleSheet("color: palette(placeholderText); font-size: 11px;")
+        toys_form.addRow("", toys_hint)
+
+        layout.addWidget(toys_group)
         layout.addStretch(1)
 
         scroll = QScrollArea()
@@ -1874,6 +2002,10 @@ class SettingsDialog(QDialog):
             btn.clicked.connect(lambda _c=False, s=stim: self._on_mind_stimulus(s))
             stim_row.addWidget(btn)
             self._mind_stim_btns.append(btn)
+        toss_btn = QPushButton("Toss toy")
+        toss_btn.setToolTip("Toss a bouncy ball, yarn ball, or toy mouse onto the screen.")
+        toss_btn.clicked.connect(self._on_toss_toy_now)
+        stim_row.addWidget(toss_btn)
         live_layout.addLayout(stim_row)
 
         layout.addWidget(live_group)
@@ -2039,6 +2171,24 @@ class SettingsDialog(QDialog):
         self._controller.apply_config(self.collect_config())
         self._controller.trigger_zoomies()
 
+    def _on_toys_ui_changed(self) -> None:
+        en = self._toys_check.isChecked()
+        self._toys_min_spin.setEnabled(en)
+        self._toys_max_spin.setEnabled(en)
+        self._toys_dur_spin.setEnabled(en)
+
+    def _on_toys_min_changed(self, value: int) -> None:
+        if self._toys_max_spin.value() < value:
+            self._toys_max_spin.setValue(value)
+
+    def _on_toys_max_changed(self, value: int) -> None:
+        if self._toys_min_spin.value() > value:
+            self._toys_min_spin.setValue(value)
+
+    def _on_toss_toy_now(self) -> None:
+        self._controller.spawn_toy("")
+        QTimer.singleShot(80, self._refresh_mind_telemetry)
+
     def _on_mind_ui_changed(self) -> None:
         en = self._mind_enabled_check.isChecked()
         for btn in self._mind_preset_btns:
@@ -2129,6 +2279,15 @@ class SettingsDialog(QDialog):
         self._mind_trait_spins["social"].setValue(int(cfg["mind_sociability"]))
         self._mind_trait_sliders["social"].setValue(int(cfg["mind_sociability"]))
         self._on_mind_ui_changed()
+        self._toys_check.setChecked(bool(cfg["toys_enabled"]))
+        self._toys_min_spin.blockSignals(True)
+        self._toys_max_spin.blockSignals(True)
+        self._toys_min_spin.setValue(int(cfg["toys_min_min"]))
+        self._toys_max_spin.setValue(int(cfg["toys_max_min"]))
+        self._toys_min_spin.blockSignals(False)
+        self._toys_max_spin.blockSignals(False)
+        self._toys_dur_spin.setValue(int(cfg["toys_duration_sec"]))
+        self._on_toys_ui_changed()
         self._offset_x_spin.setValue(int(cfg["offset_x"]))
         self._offset_y_spin.setValue(int(cfg["offset_y"]))
 
@@ -2189,6 +2348,10 @@ class SettingsDialog(QDialog):
                 "mind_playfulness": self._mind_trait_spins["play"].value(),
                 "mind_boldness": self._mind_trait_spins["bold"].value(),
                 "mind_sociability": self._mind_trait_spins["social"].value(),
+                "toys_enabled": self._toys_check.isChecked(),
+                "toys_min_min": self._toys_min_spin.value(),
+                "toys_max_min": self._toys_max_spin.value(),
+                "toys_duration_sec": self._toys_dur_spin.value(),
                 "offset_x": self._offset_x_spin.value(),
                 "offset_y": self._offset_y_spin.value(),
                 "follow_mode": self._follow_combo.currentData(),
@@ -2390,6 +2553,21 @@ class OnekoTrayApp(QObject):
                 lambda _c=False, s=stim: self._controller.send_mind_stimulus(s)
             )
             interact_menu.addAction(act)
+
+        interact_menu.addSeparator()
+        for label, ttype in (
+            ("Toss bouncy ball", "ball"),
+            ("Toss yarn ball", "yarn"),
+            ("Toss toy mouse", "mouse"),
+        ):
+            act = QAction(label, interact_menu)
+            act.triggered.connect(
+                lambda _c=False, tt=ttype: self._controller.spawn_toy(tt)
+            )
+            interact_menu.addAction(act)
+        clear_toy_act = QAction("Clear toy", interact_menu)
+        clear_toy_act.triggered.connect(self._controller.clear_toy)
+        interact_menu.addAction(clear_toy_act)
 
         self._menu.addSeparator()
 

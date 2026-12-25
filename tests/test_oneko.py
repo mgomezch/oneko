@@ -331,6 +331,35 @@ def test_mind_config_cli_args_and_telemetry_parser() -> None:
     assert oneko_gui.parse_mind_status("OK") is None
 
 
+def test_toys_config_and_cli_args() -> None:
+    sock = Path("/run/user/1000/oneko.sock")
+    cfg = oneko_gui.sanitize_config({})
+    assert cfg["toys_enabled"] is True
+    assert cfg["toys_min_min"] == 4
+    assert cfg["toys_max_min"] == 12
+    assert cfg["toys_duration_sec"] == 90
+
+    clamped = oneko_gui.sanitize_config(
+        {"toys_min_min": 20, "toys_max_min": 5, "toys_duration_sec": 3}
+    )
+    assert clamped["toys_min_min"] == 20
+    assert clamped["toys_max_min"] == 20
+    assert clamped["toys_duration_sec"] == 10
+
+    args = oneko_gui.build_oneko_args(cfg, sock)
+    assert "-toys" in args
+    assert args[args.index("-toys-min") + 1] == "240"
+    assert args[args.index("-toys-max") + 1] == "720"
+    assert args[args.index("-toys-duration") + 1] == "90"
+
+    off_args = oneko_gui.build_oneko_args(
+        oneko_gui.sanitize_config({"toys_enabled": False}), sock
+    )
+    assert "-no-toys" in off_args
+    assert "-toys" not in off_args
+
+
+
 
 
 

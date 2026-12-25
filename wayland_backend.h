@@ -41,7 +41,16 @@ int WaylandMonitorsDirty(void);
 /* Show/move/render a 32x32 1-bit XBM sprite + mask at global logical (x, y) with opacity alpha (0..255). */
 void WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits, uint8_t alpha);
 
-/* Hide (unmap) the Wayland layer surface. */
+/* Hide (unmap) the Wayland layer surface (and toy surface). */
 void WaylandHide(void);
+
+/* Show/move/render a baseW x baseH straight-ARGB pixel-art toy at global logical (x, y).
+ * Each entry in argbPixels is 0xAARRGGBB (alpha 0 = transparent, 255 = opaque); globalAlpha
+ * scales overall opacity (0..255). frameVersion changes whenever pixels should be re-uploaded. */
+void WaylandDrawToy(int x, int y, const uint32_t *argbPixels,
+                    int baseW, int baseH, uint8_t globalAlpha, uint32_t frameVersion);
+
+/* Hide (unmap) only the toy overlay surface. */
+void WaylandHideToy(void);
 
 #endif /* ONEKO_WAYLAND_BACKEND_H */

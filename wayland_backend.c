@@ -74,6 +74,29 @@ static uint8_t g_pending_alpha = 255;
 static int g_has_pending_frame = 0;
 
 static ShmSlot g_slots[SHM_SLOTS];
+
+/* Secondary layer surface for interactive pixel-art toys */
+static struct wl_surface *g_toy_surface = NULL;
+static struct zwlr_layer_surface_v1 *g_toy_layer_surface = NULL;
+static WlOutputEntry *g_toy_output = NULL;
+static int g_toy_configured = 0;
+static int g_toy_mapped = 0;
+static int g_toy_last_local_x = -999999;
+static int g_toy_last_local_y = -999999;
+static int g_toy_logical_w = 0;
+static int g_toy_logical_h = 0;
+static uint32_t g_toy_last_version = 0xFFFFFFFFu;
+static uint8_t g_toy_last_alpha = 255;
+static int g_toy_pending_x = 0;
+static int g_toy_pending_y = 0;
+static const uint32_t *g_toy_pending_pixels = NULL;
+static int g_toy_pending_w = 0;
+static int g_toy_pending_h = 0;
+static uint8_t g_toy_pending_alpha = 255;
+static uint32_t g_toy_pending_version = 0;
+static int g_toy_has_pending = 0;
+static ShmSlot g_toy_slots[SHM_SLOTS];
+
 static uint32_t g_fg_argb = 0xFF000000u;
 static uint32_t g_bg_argb = 0xFFFFFFFFu;
 static int g_no_shape = 0;
@@ -287,6 +310,31 @@ RenderSpriteToBuffer(uint32_t *dst, int pxScale,
     }
 }
 
+static void
+RenderARGBSpriteToBuffer(uint32_t *dst, int pxScale,
+                         const uint32_t *srcPixels, int baseW, int baseH,
+                         uint8_t globalAlpha)
+{
+    int dstW = baseW * pxScale;
+    for (int sy = 0; sy < baseH; sy++) {
+        for (int sx = 0; sx < baseW; sx++) {
+            uint32_t px = srcPixels[sy * baseW + sx];
+            uint32_t srcA = (px >> 24) & 0xFFu;
+            uint32_t effA = (srcA * (uint32_t)globalAlpha + 127u) / 255u;
+            uint32_t color = PremultiplyARGB(px, (uint8_t)effA);
+
+            int y0 = sy * pxScale;
+            int x0 = sx * pxScale;
+            for (int dy = 0; dy < pxScale; dy++) {
+                uint32_t *row = dst + (size_t)(y0 + dy) * (size_t)dstW + x0;
+                for (int dx = 0; dx < pxScale; dx++) {
+                    row[dx] = color;
+                }
+            }
+        }
+    }
+}
+
 /* --- Output & xdg-output listeners --- */
 
 static void
@@ -486,6 +534,27 @@ DestroyLayerSurface(void)
 }
 
 static void
+DestroyToySurface(void)
+{
+    if (g_toy_layer_surface != NULL) {
+        zwlr_layer_surface_v1_destroy(g_toy_layer_surface);
+        g_toy_layer_surface = NULL;
+    }
+    if (g_toy_surface != NULL) {
+        wl_surface_destroy(g_toy_surface);
+        g_toy_surface = NULL;
+    }
+    g_toy_output = NULL;
+    g_toy_configured = 0;
+    g_toy_mapped = 0;
+    g_toy_last_local_x = -999999;
+    g_toy_last_local_y = -999999;
+    g_toy_logical_w = 0;
+    g_toy_logical_h = 0;
+    g_toy_last_version = 0xFFFFFFFFu;
+}
+
+static void
 RegistryGlobalRemove(void *data, struct wl_registry *registry, uint32_t name)
 {
     (void)data; (void)registry;
@@ -493,6 +562,9 @@ RegistryGlobalRemove(void *data, struct wl_registry *registry, uint32_t name)
         if (g_outputs[i].global_name == name) {
             if (g_current_output == &g_outputs[i]) {
                 DestroyLayerSurface();
+            }
+            if (g_toy_output == &g_outputs[i]) {
+                DestroyToySurface();
             }
             if (g_outputs[i].xdg_output != NULL) {
                 zxdg_output_v1_destroy(g_outputs[i].xdg_output);
@@ -504,6 +576,9 @@ RegistryGlobalRemove(void *data, struct wl_registry *registry, uint32_t name)
                 g_outputs[j - 1] = g_outputs[j];
                 if (g_current_output == &g_outputs[j]) {
                     g_current_output = &g_outputs[j - 1];
+                }
+                if (g_toy_output == &g_outputs[j]) {
+                    g_toy_output = &g_outputs[j - 1];
                 }
             }
             g_num_outputs--;
@@ -693,6 +768,167 @@ CommitCurrentFrame(int x, int y, const char *pixelBits, const char *maskBits, ui
     wl_display_flush(g_display);
 }
 
+/* --- Toy layer surface lifecycle --- */
+
+static void CommitToyFrame(int x, int y, const uint32_t *argbPixels,
+                           int baseW, int baseH, uint8_t globalAlpha, uint32_t frameVersion);
+
+static void
+ToyLayerSurfaceConfigure(void *data, struct zwlr_layer_surface_v1 *ls,
+                         uint32_t serial, uint32_t width, uint32_t height)
+{
+    (void)data; (void)width; (void)height;
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    g_toy_configured = 1;
+    if (g_toy_has_pending && g_toy_pending_pixels != NULL) {
+        CommitToyFrame(g_toy_pending_x, g_toy_pending_y,
+                       g_toy_pending_pixels, g_toy_pending_w, g_toy_pending_h,
+                       g_toy_pending_alpha, g_toy_pending_version);
+    }
+}
+
+static void
+ToyLayerSurfaceClosed(void *data, struct zwlr_layer_surface_v1 *ls)
+{
+    (void)data; (void)ls;
+    DestroyToySurface();
+}
+
+static const struct zwlr_layer_surface_v1_listener g_toy_layer_surface_listener = {
+    .configure = ToyLayerSurfaceConfigure,
+    .closed = ToyLayerSurfaceClosed,
+};
+
+static int
+EnsureToySurfaceOnOutput(WlOutputEntry *target, int localX, int localY,
+                         int logicalW, int logicalH)
+{
+    if (target == NULL) {
+        return 0;
+    }
+    if (g_toy_layer_surface != NULL && g_toy_output == target
+        && g_toy_logical_w == logicalW && g_toy_logical_h == logicalH) {
+        return 1;
+    }
+
+    DestroyToySurface();
+
+    g_toy_surface = wl_compositor_create_surface(g_compositor);
+    if (g_toy_surface == NULL) {
+        return 0;
+    }
+
+    /* Toys are always click-through so users can click windows underneath cleanly. */
+    struct wl_region *empty = wl_compositor_create_region(g_compositor);
+    if (empty != NULL) {
+        wl_surface_set_input_region(g_toy_surface, empty);
+        wl_region_destroy(empty);
+    }
+
+    g_toy_layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        g_layer_shell,
+        g_toy_surface,
+        target->output,
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+        "oneko-toy");
+    if (g_toy_layer_surface == NULL) {
+        DestroyToySurface();
+        return 0;
+    }
+
+    zwlr_layer_surface_v1_set_size(g_toy_layer_surface, (uint32_t)logicalW, (uint32_t)logicalH);
+    zwlr_layer_surface_v1_set_anchor(
+        g_toy_layer_surface,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_exclusive_zone(g_toy_layer_surface, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        g_toy_layer_surface,
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_set_margin(g_toy_layer_surface, localY, 0, 0, localX);
+    zwlr_layer_surface_v1_add_listener(g_toy_layer_surface, &g_toy_layer_surface_listener, NULL);
+
+    g_toy_output = target;
+    g_toy_logical_w = logicalW;
+    g_toy_logical_h = logicalH;
+    g_toy_configured = 0;
+    g_toy_last_local_x = localX;
+    g_toy_last_local_y = localY;
+
+    wl_surface_commit(g_toy_surface);
+    wl_display_flush(g_display);
+    return 1;
+}
+
+static void
+CommitToyFrame(int x, int y, const uint32_t *argbPixels,
+               int baseW, int baseH, uint8_t globalAlpha, uint32_t frameVersion)
+{
+    if (g_toy_layer_surface == NULL || g_toy_surface == NULL || g_toy_output == NULL || !g_toy_configured) {
+        return;
+    }
+
+    int logicalW = baseW * g_scale_factor;
+    int logicalH = baseH * g_scale_factor;
+    int localX = x - g_toy_output->x;
+    int localY = y - g_toy_output->y;
+
+    if (localX < 0) localX = 0;
+    if (localY < 0) localY = 0;
+    if (g_toy_output->width > logicalW && localX > g_toy_output->width - logicalW) {
+        localX = g_toy_output->width - logicalW;
+    }
+    if (g_toy_output->height > logicalH && localY > g_toy_output->height - logicalH) {
+        localY = g_toy_output->height - logicalH;
+    }
+
+    int posChanged = (localX != g_toy_last_local_x) || (localY != g_toy_last_local_y);
+    int frameChanged = (frameVersion != g_toy_last_version)
+        || (globalAlpha != g_toy_last_alpha) || !g_toy_mapped;
+
+    if (!posChanged && !frameChanged) {
+        return;
+    }
+
+    if (posChanged) {
+        zwlr_layer_surface_v1_set_margin(g_toy_layer_surface, localY, 0, 0, localX);
+        g_toy_last_local_x = localX;
+        g_toy_last_local_y = localY;
+    }
+
+    if (frameChanged) {
+        int bufScale = g_toy_output->scale > 0 ? g_toy_output->scale : 1;
+        int pxScale = g_scale_factor * bufScale;
+        int bufW = baseW * pxScale;
+        int bufH = baseH * pxScale;
+
+        ShmSlot *slot = NULL;
+        for (int i = 0; i < SHM_SLOTS; i++) {
+            if (!g_toy_slots[i].busy) {
+                slot = &g_toy_slots[i];
+                break;
+            }
+        }
+        if (slot == NULL) {
+            slot = &g_toy_slots[0];
+        }
+        if (!EnsureShmSlot(slot, bufW, bufH)) {
+            return;
+        }
+
+        RenderARGBSpriteToBuffer(slot->pixels, pxScale, argbPixels, baseW, baseH, globalAlpha);
+        wl_surface_set_buffer_scale(g_toy_surface, bufScale);
+        wl_surface_attach(g_toy_surface, slot->buffer, 0, 0);
+        wl_surface_damage_buffer(g_toy_surface, 0, 0, bufW, bufH);
+        slot->busy = 1;
+        g_toy_last_version = frameVersion;
+        g_toy_last_alpha = globalAlpha;
+        g_toy_mapped = 1;
+    }
+
+    wl_surface_commit(g_toy_surface);
+    wl_display_flush(g_display);
+}
+
 /* --- Public API --- */
 
 int
@@ -735,10 +971,12 @@ WaylandInit(const char *fgColor, const char *bgColor,
 void
 WaylandCleanup(void)
 {
+    DestroyToySurface();
     DestroyLayerSurface();
 
     for (int i = 0; i < SHM_SLOTS; i++) {
         DestroyShmSlot(&g_slots[i]);
+        DestroyShmSlot(&g_toy_slots[i]);
     }
 
     for (int i = 0; i < g_num_outputs; i++) {
@@ -907,9 +1145,58 @@ WaylandDrawFrame(int x, int y, const char *pixelBits, const char *maskBits, uint
 void
 WaylandHide(void)
 {
+    WaylandHideToy();
     g_has_pending_frame = 0;
     if (g_layer_surface != NULL || g_surface != NULL) {
         DestroyLayerSurface();
+        if (g_display != NULL) {
+            wl_display_flush(g_display);
+        }
+    }
+}
+
+void
+WaylandDrawToy(int x, int y, const uint32_t *argbPixels,
+               int baseW, int baseH, uint8_t globalAlpha, uint32_t frameVersion)
+{
+    if (argbPixels == NULL || baseW <= 0 || baseH <= 0 || g_display == NULL) {
+        return;
+    }
+    int logicalW = baseW * g_scale_factor;
+    int logicalH = baseH * g_scale_factor;
+    WlOutputEntry *target = PickOutputForPoint(x + logicalW / 2, y + logicalH / 2);
+    if (target == NULL) {
+        return;
+    }
+
+    g_toy_pending_x = x;
+    g_toy_pending_y = y;
+    g_toy_pending_pixels = argbPixels;
+    g_toy_pending_w = baseW;
+    g_toy_pending_h = baseH;
+    g_toy_pending_alpha = globalAlpha;
+    g_toy_pending_version = frameVersion;
+    g_toy_has_pending = 1;
+
+    int localX = x - target->x;
+    int localY = y - target->y;
+    if (localX < 0) localX = 0;
+    if (localY < 0) localY = 0;
+
+    if (!EnsureToySurfaceOnOutput(target, localX, localY, logicalW, logicalH)) {
+        return;
+    }
+    if (g_toy_configured) {
+        CommitToyFrame(x, y, argbPixels, baseW, baseH, globalAlpha, frameVersion);
+    }
+}
+
+void
+WaylandHideToy(void)
+{
+    g_toy_has_pending = 0;
+    if (g_toy_layer_surface != NULL || g_toy_surface != NULL) {
+        DestroyToySurface();
         if (g_display != NULL) {
             wl_display_flush(g_display);
         }

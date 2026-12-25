@@ -48,6 +48,13 @@ typedef struct {
     int zoomiesMaxSec;
     int zoomiesDurationSec;
     int wanderAllowed;
+    int toyActive;
+    double toyDist;
+    double toySpeed;
+    int toyHitByCursor;
+    int toyHitByCat;
+    int toyJustSpawned;
+    const char *toyName;
 } MindPercept;
 
 typedef struct {
@@ -62,6 +69,8 @@ typedef struct {
     int wantZoomies;
     int wantSleep;
     int wakeFromSleep;
+    int wantPlayToy;       /* 0=ignore, 1=curious stalk/tap, 2=enthusiastic chase & bat */
+    int toyAimCursor;      /* 1=nudge toy toward cursor to invite play */
 } MindDirective;
 
 typedef struct {
@@ -94,6 +103,9 @@ typedef struct {
     int playOrbitSign;
     double playOrbitSwitchSec;
     double petCooldownSec;
+    double toyInterestSec;
+    int playingWithToy;
+    char lastToyName[16];
     char thought[128];
 } MindState;
 

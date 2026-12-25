@@ -40,6 +40,28 @@ MindMoodName(MindMood mood)
 static void
 UpdateThoughtText(MindState *m)
 {
+    const char *toyLabel = m->lastToyName[0] ? m->lastToyName : "toy";
+    if (m->playingWithToy >= 2) {
+        if (m->mood == MIND_ZOOMIES) {
+            snprintf(m->thought, sizeof(m->thought),
+                     "ZOOMIES! Batting the %s everywhere!", toyLabel);
+            return;
+        }
+        snprintf(m->thought, sizeof(m->thought),
+                 "Playful! Chasing and swatting the %s!", toyLabel);
+        return;
+    }
+    if (m->playingWithToy == 1) {
+        if (m->mood == MIND_ATTENTION) {
+            snprintf(m->thought, sizeof(m->thought),
+                     "Nudging the %s toward you — play with me!", toyLabel);
+            return;
+        }
+        snprintf(m->thought, sizeof(m->thought),
+                 "Curious about the %s — stalking it softly", toyLabel);
+        return;
+    }
+
     const char *msg = "Relaxing";
     switch (m->mood) {
     case MIND_NAPPING:
@@ -306,6 +328,52 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
         m->boredom = Clamp01(m->boredom - 0.05);
     }
 
+    /* Interactive toy appraisal */
+    if (m->toyInterestSec > 0.0) {
+        m->toyInterestSec -= dt;
+        if (m->toyInterestSec < 0.0) m->toyInterestSec = 0.0;
+    }
+    if (p->toyActive) {
+        if (p->toyName != NULL && p->toyName[0] != '\0') {
+            snprintf(m->lastToyName, sizeof(m->lastToyName), "%s", p->toyName);
+        }
+        if (p->toyJustSpawned) {
+            m->toyInterestSec = 6.0;
+            m->curiosity = Clamp01(m->curiosity + 0.28);
+            m->arousal = Clamp01(m->arousal + 0.14 * playF);
+            m->boredom = Clamp01(m->boredom - 0.15);
+        }
+        if (p->toyHitByCursor) {
+            m->toyInterestSec = 8.0;
+            m->timeSinceInteractionSec = 0.0;
+            m->curiosity = Clamp01(m->curiosity + 0.30);
+            m->arousal = Clamp01(m->arousal + 0.24 * playF);
+            m->boredom = Clamp01(m->boredom - 0.25);
+            m->attentionNeed = Clamp01(m->attentionNeed - 0.15);
+            m->trust = Clamp01(m->trust + 0.03);
+            if (m->nervousness > 0.60 && p->toyDist < 170.0 && p->toySpeed > 750.0) {
+                double vuln = 1.2 - 0.65 * m->cfg.boldness;
+                m->nervousness = Clamp01(m->nervousness + 0.14 * vuln);
+            } else {
+                m->nervousness = Clamp01(m->nervousness - 0.07);
+            }
+        }
+        if (p->toyHitByCat) {
+            m->toyInterestSec = 5.0;
+            m->boredom = Clamp01(m->boredom - 0.16);
+            m->arousal = Clamp01(m->arousal + 0.07);
+            m->energy = Clamp01(m->energy - 0.025);
+        }
+        if (p->toySpeed > 45.0 && m->nervousness < 0.50) {
+            m->curiosity = Clamp01(m->curiosity + 0.09 * dt);
+            m->arousal = Clamp01(m->arousal + 0.06 * playF * dt);
+            m->boredom = Clamp01(m->boredom - 0.05 * dt);
+        }
+    } else {
+        m->toyInterestSec = 0.0;
+        m->playingWithToy = 0;
+    }
+
     /* --- 2. Homeostatic drive dynamics --- */
     if (m->mood == MIND_ZOOMIES) {
         double dur = p->zoomiesDurationSec > 3 ? (double)p->zoomiesDurationSec : 15.0;
@@ -387,13 +455,15 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
             m->timeSinceZoomiesSec = 0.0;
         } else if (m->moodElapsedSec >= 2.6
                    || (m->mood == MIND_NERVOUS && m->nervousness < 0.22)
-                   || (m->mood == MIND_NAPPING && m->wiggleScore > 0.55)) {
+                   || (m->mood == MIND_NAPPING && m->wiggleScore > 0.55)
+                   || (p->toyActive && p->toyHitByCursor && m->mood == MIND_NAPPING && m->energy > 0.45)) {
             /* Score candidate moods */
             double scores[8];
-            scores[MIND_NAPPING]   = (1.0 - m->energy) * 0.85 + (1.0 - m->arousal) * 0.35 - m->wiggleScore * 0.6;
+            double toyPlayBoost = (p->toyActive && (m->toyInterestSec > 0.0 || p->toySpeed > 75.0)) ? 1.0 : 0.0;
+            scores[MIND_NAPPING]   = (1.0 - m->energy) * 0.85 + (1.0 - m->arousal) * 0.35 - m->wiggleScore * 0.6 - toyPlayBoost * 0.35;
             scores[MIND_CONTENT]   = m->trust * 0.45 + (1.0 - m->arousal) * 0.35 + (1.0 - m->boredom) * 0.25 - m->nervousness * 0.6;
-            scores[MIND_CURIOUS]   = m->curiosity * 0.90 + m->energy * 0.20 - m->nervousness * 0.55;
-            scores[MIND_PLAYFUL]   = (m->wiggleScore * 0.70 + m->arousal * 0.45 + m->energy * 0.35) * playF - m->nervousness * 0.65;
+            scores[MIND_CURIOUS]   = m->curiosity * 0.90 + m->energy * 0.20 + toyPlayBoost * 0.18 - m->nervousness * 0.55;
+            scores[MIND_PLAYFUL]   = (m->wiggleScore * 0.70 + m->arousal * 0.45 + m->energy * 0.35 + toyPlayBoost * 0.36) * playF - m->nervousness * 0.65;
             scores[MIND_ATTENTION] = m->attentionNeed * 0.85 * socF + m->trust * 0.25 - m->nervousness * 0.60 - (1.0 - m->energy) * 0.35;
             scores[MIND_NERVOUS]   = m->nervousness * 1.25;
             scores[MIND_EXPLORING] = p->wanderAllowed
@@ -435,6 +505,9 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
     case MIND_CONTENT:
         dir.speedMult = 0.85;
         dir.tempoMult = 1.10;
+        if (p->toyActive && m->toyInterestSec > 0.0 && m->energy > 0.42) {
+            dir.wantPlayToy = 1;
+        }
         break;
     case MIND_CURIOUS:
         /* Stalk-and-pause cadence: creep for ~1.1s, pause watchfully for ~0.65s */
@@ -445,6 +518,9 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
         dir.speedMult = 0.60;
         dir.tempoMult = 1.05;
         dir.stalkPause = (m->stalkPhaseSec > 1.10) ? 1 : 0;
+        if (p->toyActive && (p->toySpeed > 30.0 || m->toyInterestSec > 0.0 || m->curiosity > 0.48)) {
+            dir.wantPlayToy = 1;
+        }
         break;
     case MIND_PLAYFUL:
         m->playOrbitSwitchSec += dt;
@@ -457,12 +533,19 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
         if (m->wiggleScore > 0.35) {
             dir.playOrbitDir = m->playOrbitSign;
         }
-        dir.wakeFromSleep = (m->wiggleScore > 0.55) ? 1 : 0;
+        if (p->toyActive) {
+            dir.wantPlayToy = 2;
+        }
+        dir.wakeFromSleep = (m->wiggleScore > 0.55 || (p->toyActive && m->toyInterestSec > 0.0)) ? 1 : 0;
         break;
     case MIND_ATTENTION:
         dir.speedMult = 0.95;
         dir.tempoMult = 0.95;
         dir.wantAttention = 1;
+        if (p->toyActive && p->toyDist < 600.0 && m->energy > 0.35) {
+            dir.wantPlayToy = 1;
+            dir.toyAimCursor = 1;
+        }
         break;
     case MIND_NERVOUS:
         dir.speedMult = 1.48;
@@ -474,16 +557,23 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
         dir.speedMult = 0.78;
         dir.tempoMult = 1.0;
         dir.wantExplore = 1;
+        if (p->toyActive && m->energy > 0.38 && (p->toySpeed > 35.0 || m->toyInterestSec > 0.0 || m->cfg.playfulness > 0.45)) {
+            dir.wantPlayToy = 1;
+        }
         dir.wakeFromSleep = (m->energy > 0.78 && m->boredom > 0.45) ? 1 : 0;
         break;
     case MIND_ZOOMIES:
         dir.speedMult = 1.65;
         dir.tempoMult = 0.66;
         dir.wantZoomies = 1;
+        if (p->toyActive) {
+            dir.wantPlayToy = 2;
+        }
         dir.wakeFromSleep = 1;
         break;
     }
 
+    m->playingWithToy = dir.wantPlayToy;
     UpdateThoughtText(m);
     return dir;
 }

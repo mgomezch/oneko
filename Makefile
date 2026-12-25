@@ -14,7 +14,7 @@ WLR_PROTOCOLS_DIR ?= $(shell pkg-config --variable=pkgdatadir wlr-protocols 2>/d
 
 PROTO_SRCS =
 PROTO_HDRS =
-EXTRA_SRCS = mind.c
+EXTRA_SRCS = mind.c toy.c
 
 ifeq ($(USE_WAYLAND),1)
 CPPFLAGS += -DUSE_WAYLAND -I.
@@ -50,7 +50,7 @@ wlr-layer-shell-unstable-v1-client-protocol.h: xdg-shell-client-protocol.h
 wlr-layer-shell-unstable-v1-client-protocol.c: xdg-shell-client-protocol.h
 	$(WAYLAND_SCANNER) private-code $(WLR_PROTOCOLS_DIR)/unstable/wlr-layer-shell-unstable-v1.xml $@
 
-oneko: oneko.c oneko.h patchlevel.h mind.c mind.h $(if $(filter 1,$(USE_WAYLAND)),wayland_backend.c wayland_backend.h) $(PROTO_HDRS) $(PROTO_SRCS)
+oneko: oneko.c oneko.h patchlevel.h mind.c mind.h toy.c toy.h $(if $(filter 1,$(USE_WAYLAND)),wayland_backend.c wayland_backend.h) $(PROTO_HDRS) $(PROTO_SRCS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ oneko.c $(EXTRA_SRCS) $(LDFLAGS) $(LDLIBS)
 
 install: oneko

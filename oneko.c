@@ -9,6 +9,7 @@ static char rcsid[] = "$Header: /home/sun/unix/kato/xsam/oneko/oneko.c,v 1.5 90/
 #include "oneko.h"
 #include "patchlevel.h"
 #include "mind.h"
+#include "toy.h"
 #ifdef USE_WAYLAND
 #include "wayland_backend.h"
 #endif
@@ -118,6 +119,9 @@ MindState CatMind;
 MindDirective CurrentMindDir;
 Bool    PendingWindowNovelty = False;
 Bool    PendingMindTouch = False;
+ToyState CatToy;
+long long LastToyUpdateUsec = 0;
+long long LastPointerUsec = 0;
 long long LastMindUpdateUsec = 0;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
@@ -1141,6 +1145,78 @@ ComputeCurrentAlpha(void)
     return (unsigned char)ClampInt(alpha, 0, 255);
 }
 
+static int
+CurrentToyPlayStrength(void)
+{
+    if (!CatToy.active) {
+        return 0;
+    }
+    if (CatMind.cfg.enabled) {
+        return CurrentMindDir.wantPlayToy;
+    }
+    if (ZoomiesActive) {
+        return 2;
+    }
+    if (ToyIsMoving(&CatToy) || CatToy.ageSec < 12.0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void
+DrawToyNow(void)
+{
+#ifdef USE_WAYLAND
+    if (!UseWayland) {
+        return;
+    }
+    if (IsHidden || !CatToy.active) {
+        WaylandHideToy();
+        return;
+    }
+    int baseTrans = TranslucencyEnabled ? ClampInt(BaseTranslucency, 0, 65) : 0;
+    uint8_t baseA = (uint8_t)ClampInt((int)lround((1.0 - (double)baseTrans / 100.0) * 255.0), 40, 255);
+    uint8_t effA = ToyComputeAlpha(&CatToy, baseA);
+    WaylandDrawToy((int)lround(CatToy.x), (int)lround(CatToy.y),
+                   ToyGetSpriteARGB(&CatToy),
+                   TOY_BASE_SIZE, TOY_BASE_SIZE,
+                   effA, CatToy.frameVersion);
+#endif
+}
+
+static void
+StepToyPhysics(long long nowUsec)
+{
+    double dtSec = (LastToyUpdateUsec > 0)
+        ? (double)(nowUsec - LastToyUpdateUsec) / 1000000.0
+        : 0.025;
+    LastToyUpdateUsec = nowUsec;
+
+    if (IsHidden) {
+        DrawToyNow();
+        return;
+    }
+    if (!CatToy.active) {
+        return;
+    }
+
+    int catW = BITMAP_WIDTH * ScaleFactor;
+    int catH = BITMAP_HEIGHT * ScaleFactor;
+    double stepSec = IntervalTime > 1000L ? (double)IntervalTime / 1000000.0 : 0.125;
+    double catVx = (NekoState >= NEKO_U_MOVE && NekoState <= NEKO_DR_MOVE) ? (double)NekoMoveDx / stepSec : 0.0;
+    double catVy = (NekoState >= NEKO_U_MOVE && NekoState <= NEKO_DR_MOVE) ? (double)NekoMoveDy / stepSec : 0.0;
+    int ptrX = ExternalPointerValid ? ExternalPointerX : RawMouseX;
+    int ptrY = ExternalPointerValid ? ExternalPointerY : RawMouseY;
+    int playStrength = CurrentToyPlayStrength();
+    int aimCursor = (CatMind.cfg.enabled && CurrentMindDir.toyAimCursor) ? 1 : 0;
+
+    ToyProcessCatContact(&CatToy, NekoX, NekoY, catW, catH,
+                         catVx, catVy, ptrX, ptrY,
+                         aimCursor, playStrength, ScaleFactor);
+    ToyUpdate(&CatToy, dtSec, ScaleFactor, DeskMinX, DeskMinY, DeskMaxX, DeskMaxY);
+    DrawToyNow();
+}
+
 static void RefreshAlphaNow(void);
 static Bool IsOutputFullscreen(const char *name);
 static Bool RectsIntersect(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh);
@@ -1856,9 +1932,48 @@ HandleControlCommand(int fd, char *line)
         char mBuf[512];
         MindFormatStatus(&CatMind, mBuf, sizeof(mBuf));
         SendReply(fd, mBuf);
+    } else if (strncmp(line, "TOY_CONFIG ", 11) == 0) {
+        int en = 1, minS = 240, maxS = 720, lifeS = 90;
+        if (sscanf(line + 11, "%d %d %d %d", &en, &minS, &maxS, &lifeS) == 4) {
+            ToySetConfig(&CatToy, en, minS, maxS, lifeS);
+            DrawToyNow();
+            SendReply(fd, "OK\n");
+        } else {
+            SendReply(fd, "ERR invalid TOY_CONFIG\n");
+        }
+    } else if (strcmp(line, "SPAWN_TOY") == 0 || strncmp(line, "SPAWN_TOY ", 10) == 0) {
+        int typeOrRand = -1;
+        if (strlen(line) > 10) {
+            ToyType parsed;
+            if (ToyParseType(line + 10, &parsed)) {
+                typeOrRand = (int)parsed;
+            }
+        }
+        int catW = BITMAP_WIDTH * ScaleFactor;
+        int catH = BITMAP_HEIGHT * ScaleFactor;
+        int ptrX = ExternalPointerValid ? ExternalPointerX : (DeskMinX + (DeskMaxX - DeskMinX) / 2);
+        int ptrY = ExternalPointerValid ? ExternalPointerY : (DeskMinY + (DeskMaxY - DeskMinY) / 2);
+        ToySpawn(&CatToy, typeOrRand,
+                 NekoX, NekoY, catW, catH,
+                 ptrX, ptrY, ExternalPointerValid ? 1 : 0,
+                 ScaleFactor, DeskMinX, DeskMinY, DeskMaxX, DeskMaxY);
+        LastToyUpdateUsec = MonotonicUsec();
+        DrawToyNow();
+        SendReply(fd, "OK\n");
+    } else if (strcmp(line, "CLEAR_TOY") == 0) {
+        ToyClear(&CatToy);
+        DrawToyNow();
+        SendReply(fd, "OK\n");
+    } else if (strcmp(line, "TOY_STATUS") == 0) {
+        char tBuf[256];
+        ToyFormatStatus(&CatToy, ScaleFactor, tBuf, sizeof(tBuf));
+        SendReply(fd, tBuf);
     } else if (strncmp(line, "POINTER ", 8) == 0) {
         int px = 0, py = 0;
         if (sscanf(line + 8, "%d %d", &px, &py) == 2) {
+            long long nowPtr = MonotonicUsec();
+            double ptrDt = (LastPointerUsec > 0) ? (double)(nowPtr - LastPointerUsec) / 1000000.0 : 0.025;
+            LastPointerUsec = nowPtr;
             if (!IsHidden) {
                 int oldX = ExternalPointerValid ? ExternalPointerX : px;
                 int oldY = ExternalPointerValid ? ExternalPointerY : py;
@@ -1867,6 +1982,10 @@ HandleControlCommand(int fd, char *line)
                     if (NekoState == NEKO_SLEEP && PersistentSleep) {
                         PendingSleepTouch = True;
                     }
+                }
+                if (ToyProcessCursor(&CatToy, oldX, oldY, px, py, ptrDt, ScaleFactor,
+                                     DeskMinX, DeskMinY, DeskMaxX, DeskMaxY)) {
+                    DrawToyNow();
                 }
             }
             ExternalPointerX = px;
@@ -1906,7 +2025,7 @@ HandleControlCommand(int fd, char *line)
         }
         char reply[1024];
         snprintf(reply, sizeof(reply),
-                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d zoomies=%d zoomies_en=%d mood=%s monitors=%d fs_outputs=%s\n",
+                 "backend=%s hidden=%d manual=%d auto_hide=%d any_monitor=%d scale=%d state=%d pos=%d,%d ptr=%d,%d min_dist=%d max_dist=%d max_mode=%s persist_sleep=%d alpha=%u wander=%d wander_en=%d zoomies=%d zoomies_en=%d mood=%s toy=%s monitors=%d fs_outputs=%s\n",
                  UseWayland ? "wayland" : "x11",
                  IsHidden ? 1 : 0,
                  ManualHidden ? 1 : 0,
@@ -1927,6 +2046,7 @@ HandleControlCommand(int fd, char *line)
                  ZoomiesActive ? 1 : 0,
                  ZoomiesEnabled ? 1 : 0,
                  CatMind.cfg.enabled ? MindMoodName(CatMind.mood) : "classic",
+                 CatToy.active ? ToyTypeName(CatToy.type) : "none",
                  NumMonitors,
                  outList);
         SendReply(fd, reply);
@@ -2364,6 +2484,11 @@ IsNekoMoveStart()
         return True;
     }
 
+    if (CatToy.active && CurrentToyPlayStrength() > 0
+        && !WouldMoveBeBlocked() && (NekoMoveDx != 0 || NekoMoveDy != 0)) {
+        return True;
+    }
+
     if (MaxDistance > 0 && MaxDistanceMode != MAX_DIST_OFF) {
         double effMax = (double)(MaxDistance > effMinDist ? MaxDistance : effMinDist);
 
@@ -2598,6 +2723,22 @@ CalcDxDy()
             NekoMoveDx = NekoMoveDy = 0;
             return;
         }
+        if (CatToy.active) {
+            double toyCx, toyCy;
+            ToyGetCenter(&CatToy, ScaleFactor, &toyCx, &toyCy);
+            double toyToMouse = hypot(toyCx - (double)MouseX, toyCy - (double)MouseY);
+            if (MinDistance == 0 || toyToMouse >= (double)MinDistance - 24.0) {
+                double tx = toyCx - ((double)NekoX + (double)(BITMAP_WIDTH * ScaleFactor) * 0.5);
+                double ty = toyCy - ((double)NekoY + (double)(BITMAP_HEIGHT * ScaleFactor) * 0.6);
+                double tLen = hypot(tx, ty);
+                if (tLen > 4.0) {
+                    double step = tLen <= zoomSpeed ? tLen : zoomSpeed;
+                    NekoMoveDx = (int)round((step * tx) / tLen);
+                    NekoMoveDy = (int)round((step * ty) / tLen);
+                    return;
+                }
+            }
+        }
         if (!ZoomiesHasTarget) {
             if (PickZoomiesTarget(&ZoomiesTargetX, &ZoomiesTargetY)) {
                 ZoomiesHasTarget = True;
@@ -2735,6 +2876,57 @@ CalcDxDy()
                 NekoMoveDy = uy >= 0.0 ? 1 : -1;
             }
         }
+    } else if (CatToy.active && CurrentToyPlayStrength() > 0
+               && !(MaxDistance > 0
+                    && (MaxDistanceMode == MAX_DIST_COMFORT || MaxDistanceMode == MAX_DIST_LEASH)
+                    && Length > (double)(MaxDistance > effMinDist ? MaxDistance : effMinDist))) {
+        int playStr = CurrentToyPlayStrength();
+        if (playStr == 1 && CatMind.cfg.enabled && CurrentMindDir.stalkPause) {
+            MoveIntent = MOVE_INTENT_IDLE;
+            NekoMoveDx = NekoMoveDy = 0;
+        } else {
+            double toyCx, toyCy;
+            ToyGetCenter(&CatToy, ScaleFactor, &toyCx, &toyCy);
+            /* Respect personal space: if the toy sits inside effMinDist of the cursor, wait on the ring! */
+            double goalX = toyCx;
+            double goalY = toyCy;
+            if (effMinDist > 0) {
+                double mx = toyCx - (double)MouseX;
+                double my = toyCy - (double)MouseY;
+                double mLen = hypot(mx, my);
+                double safeR = (double)effMinDist + 16.0;
+                if (mLen < safeR) {
+                    if (mLen < 1e-4) {
+                        mx = ((double)NekoX + (double)(BITMAP_WIDTH * ScaleFactor) * 0.5) - (double)MouseX;
+                        my = ((double)NekoY + (double)(BITMAP_HEIGHT * ScaleFactor) * 0.5) - (double)MouseY;
+                        mLen = hypot(mx, my);
+                    }
+                    if (mLen > 1e-4) {
+                        goalX = (double)MouseX + (mx / mLen) * safeR;
+                        goalY = (double)MouseY + (my / mLen) * safeR;
+                    }
+                }
+            }
+            double catCx = (double)NekoX + (double)(BITMAP_WIDTH * ScaleFactor) * 0.5;
+            double catCy = (double)NekoY + (double)(BITMAP_HEIGHT * ScaleFactor) * 0.6;
+            double dx = goalX - catCx;
+            double dy = goalY - catCy;
+            double dLen = hypot(dx, dy);
+            double toyChaseSpeed = effSpeed * (playStr >= 2 ? 1.15 : 0.85);
+            if (toyChaseSpeed < 2.0) toyChaseSpeed = 2.0;
+            if (dLen <= 6.0) {
+                MoveIntent = MOVE_INTENT_IDLE;
+                NekoMoveDx = NekoMoveDy = 0;
+            } else if (dLen <= toyChaseSpeed) {
+                MoveIntent = MOVE_INTENT_CHASING;
+                NekoMoveDx = (int)round(dx);
+                NekoMoveDy = (int)round(dy);
+            } else {
+                MoveIntent = MOVE_INTENT_CHASING;
+                NekoMoveDx = (int)round((toyChaseSpeed * dx) / dLen);
+                NekoMoveDy = (int)round((toyChaseSpeed * dy) / dLen);
+            }
+        }
     } else if (Length == 0.0 || (effMinDist > 0 && Length <= (double)effMinDist + deadband)) {
         MoveIntent = MOVE_INTENT_IDLE;
         if (CatMind.cfg.enabled && CurrentMindDir.playOrbitDir != 0 && Length > 10.0) {
@@ -2807,11 +2999,38 @@ void
 NekoThinkDraw()
 {
     long long nowUsec = MonotonicUsec();
+    double tickDtSec = (LastMindUpdateUsec > 0)
+        ? (double)(nowUsec - LastMindUpdateUsec) / 1000000.0
+        : (double)IntervalTime / 1000000.0;
+    if (tickDtSec < 0.01) tickDtSec = 0.01;
+    if (tickDtSec > 0.5) tickDtSec = 0.5;
+
+    /* Autonomous toy discovery when awake & active */
+    if (CatToy.cfg.enabled && !CatToy.active && !IsHidden) {
+        int allowSpawn = (NekoState != NEKO_SLEEP);
+        double rateMult = 1.0;
+        if (CatMind.cfg.enabled) {
+            if (CatMind.mood == MIND_NAPPING || CatMind.mood == MIND_NERVOUS) {
+                allowSpawn = 0;
+            } else if (CatMind.mood == MIND_PLAYFUL || CatMind.mood == MIND_EXPLORING) {
+                rateMult = 1.5;
+            }
+        }
+        if (ToyTickSpawnTimer(&CatToy, tickDtSec * rateMult, allowSpawn)) {
+            int catW = BITMAP_WIDTH * ScaleFactor;
+            int catH = BITMAP_HEIGHT * ScaleFactor;
+            int ptrX = ExternalPointerValid ? ExternalPointerX : RawMouseX;
+            int ptrY = ExternalPointerValid ? ExternalPointerY : RawMouseY;
+            ToySpawn(&CatToy, -1, NekoX, NekoY, catW, catH,
+                     ptrX, ptrY, 0, ScaleFactor,
+                     DeskMinX, DeskMinY, DeskMaxX, DeskMaxY);
+            LastToyUpdateUsec = nowUsec;
+            DrawToyNow();
+        }
+    }
 
     if (CatMind.cfg.enabled) {
-        double dtSec = (LastMindUpdateUsec > 0)
-            ? (double)(nowUsec - LastMindUpdateUsec) / 1000000.0
-            : (double)IntervalTime / 1000000.0;
+        double dtSec = tickDtSec;
         LastMindUpdateUsec = nowUsec;
 
         int catW = BITMAP_WIDTH * ScaleFactor;
@@ -2840,11 +3059,31 @@ NekoThinkDraw()
         perc.zoomiesMaxSec = ZoomiesMaxSec;
         perc.zoomiesDurationSec = ZoomiesDurationSec;
         perc.wanderAllowed = WanderEnabled ? 1 : 0;
+        perc.toyActive = CatToy.active ? 1 : 0;
+        if (CatToy.active) {
+            double tcx, tcy;
+            ToyGetCenter(&CatToy, ScaleFactor, &tcx, &tcy);
+            perc.toyDist = hypot(tcx - ((double)NekoX + (double)catW * 0.5),
+                                 tcy - ((double)NekoY + (double)catH * 0.5));
+            perc.toySpeed = ToyGetSpeed(&CatToy);
+            perc.toyHitByCursor = CatToy.justHitByCursor;
+            perc.toyHitByCat = CatToy.justHitByCat;
+            perc.toyJustSpawned = CatToy.justSpawned;
+            perc.toyName = ToyTypeName(CatToy.type);
+        }
 
         PendingMindTouch = False;
         PendingWindowNovelty = False;
+        CatToy.justHitByCursor = 0;
+        CatToy.justHitByCat = 0;
+        CatToy.justSpawned = 0;
 
         CurrentMindDir = MindUpdate(&CatMind, &perc, dtSec);
+
+        if (CurrentMindDir.wantPlayToy > 0 && NekoState == NEKO_SLEEP
+            && CurrentMindDir.wakeFromSleep && !PersistentSleep && !IsHidden) {
+            SetNekoState(NEKO_AWAKE);
+        }
 
         if (CurrentMindDir.wantZoomies && !ZoomiesActive && !IsHidden) {
             StartZoomies();
@@ -2874,6 +3113,10 @@ NekoThinkDraw()
             }
         }
     } else {
+        LastMindUpdateUsec = nowUsec;
+        CatToy.justHitByCursor = 0;
+        CatToy.justHitByCat = 0;
+        CatToy.justSpawned = 0;
         CurrentMindDir.speedMult = 1.0;
         CurrentMindDir.tempoMult = 1.0;
         CurrentMindDir.extraMinDist = 0;
@@ -2884,6 +3127,8 @@ NekoThinkDraw()
         CurrentMindDir.wantZoomies = 0;
         CurrentMindDir.wantSleep = 0;
         CurrentMindDir.wakeFromSleep = 0;
+        CurrentMindDir.wantPlayToy = 0;
+        CurrentMindDir.toyAimCursor = 0;
     }
 
     if (ZoomiesActive) {
@@ -3224,6 +3469,7 @@ ProcessNeko()
 
   long long tickUsec = IntervalTime > 1000L ? (long long)IntervalTime : 1000L;
   long long nextTick = MonotonicUsec();
+  long long nextToyTick = nextTick;
 
   /* メイン処理 */
 
@@ -3244,6 +3490,12 @@ ProcessNeko()
 
     long long now = MonotonicUsec();
     Bool sleepForever = CanSleepCompletelyWhileHidden();
+
+    if (!sleepForever && CatToy.active && now >= nextToyTick) {
+      StepToyPhysics(now);
+      long long toyStep = ToyIsMoving(&CatToy) ? 25000LL : 100000LL;
+      nextToyTick = now + toyStep;
+    }
 
     if (!sleepForever && now >= nextTick) {
       NekoThinkDraw();
@@ -3303,7 +3555,11 @@ ProcessNeko()
 
     int timeoutMs = -1;
     if (!sleepForever) {
-      long long waitUsec = nextTick - MonotonicUsec();
+      long long earliest = nextTick;
+      if (CatToy.active && nextToyTick < earliest) {
+        earliest = nextToyTick;
+      }
+      long long waitUsec = earliest - MonotonicUsec();
       if (waitUsec < 1000LL) {
         waitUsec = 1000LL;
       }
@@ -3323,6 +3579,12 @@ ProcessNeko()
       ProcessControlEvents(pfds, listenIdx, clientStartIdx);
       if (sleepForever && !CanSleepCompletelyWhileHidden()) {
         nextTick = MonotonicUsec();
+        nextToyTick = nextTick;
+      } else if (CatToy.active && ToyIsMoving(&CatToy)) {
+        long long wakeNow = MonotonicUsec();
+        if (nextToyTick > wakeNow + 25000LL) {
+          nextToyTick = wakeNow;
+        }
       }
     }
   }
@@ -3677,6 +3939,39 @@ GetArguments(argc, argv, theDisplayName)
         exit(1);
       }
     }
+    else if (strcmp(argv[ArgCounter], "-toys") == 0) {
+      CatToy.cfg.enabled = 1;
+    }
+    else if (strcmp(argv[ArgCounter], "-no-toys") == 0) {
+      CatToy.cfg.enabled = 0;
+    }
+    else if (strcmp(argv[ArgCounter], "-toys-min") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatToy.cfg.minIntervalSec = ClampInt(atoi(argv[ArgCounter]), 10, 86400);
+      } else {
+        fprintf(stderr, "%s: -toys-min option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-toys-max") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatToy.cfg.maxIntervalSec = ClampInt(atoi(argv[ArgCounter]), 10, 86400);
+      } else {
+        fprintf(stderr, "%s: -toys-max option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-toys-duration") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatToy.cfg.lifetimeSec = ClampInt(atoi(argv[ArgCounter]), 10, 3600);
+      } else {
+        fprintf(stderr, "%s: -toys-duration option error.\n", ProgramName);
+        exit(1);
+      }
+    }
     else if (strcmp(argv[ArgCounter], "-name") == 0) {
       ArgCounter++;
       if (ArgCounter < argc) {
@@ -3799,11 +4094,15 @@ main(argc, argv)
   ProgramName = argv[0];
   srand((unsigned int)(time(NULL) ^ getpid()));
   MindInit(&CatMind);
+  ToyInit(&CatToy);
 
   argc--;
   argv++;
 
   GetArguments(argc, argv, theDisplayName);
+  ToySetConfig(&CatToy, CatToy.cfg.enabled,
+               CatToy.cfg.minIntervalSec, CatToy.cfg.maxIntervalSec,
+               CatToy.cfg.lifetimeSec);
 
   XSetErrorHandler(NekoErrorHandler);
 
