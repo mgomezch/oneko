@@ -40,6 +40,7 @@ typedef struct {
     int maxDistanceMode;  /* 0=off, 1=comfort, 2=attention, 3=leash */
     int isMoving;
     int isSleeping;
+    int isGrooming;
     int isHidden;
     int touchedCat;
     int activeWindowChanged;
@@ -70,6 +71,8 @@ typedef struct {
     int wantZoomies;
     int wantSleep;
     int wakeFromSleep;
+    int wantGroom;         /* 1=grooming drive wants wash/scratch; 0=sit calmly */
+    int alertTrigger;      /* 1=genuine startle/novelty transition worthy of Alert pose */
     int wantPlayToy;       /* 0=ignore, 1=curious stalk/tap, 2=enthusiastic chase & bat */
     int toyAimCursor;      /* 1=nudge toy toward cursor to invite play */
 } MindDirective;
@@ -85,9 +88,12 @@ typedef struct {
     double attentionNeed;
     double boredom;
     double trust;
+    double grooming;
 
     /* Current mood & timers */
     MindMood mood;
+    int groomingActive;
+    int wasSleeping;
     double moodElapsedSec;
     double timeSinceZoomiesSec;
     double timeSinceInteractionSec;

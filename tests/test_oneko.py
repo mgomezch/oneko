@@ -325,7 +325,7 @@ def test_mind_config_cli_args_and_telemetry_parser() -> None:
 
     sample = (
         "enabled=1 mood=curious energy=0.74 arousal=0.38 curiosity=0.69 "
-        "nervousness=0.12 attention=0.31 boredom=0.25 trust=0.62 "
+        "nervousness=0.12 attention=0.31 boredom=0.25 trust=0.62 grooming=0.34 "
         "play=0.55 bold=0.55 social=0.55 energetic=0.15 thought=Stalking something interesting"
     )
     parsed = oneko_gui.parse_mind_status(sample)
@@ -333,6 +333,7 @@ def test_mind_config_cli_args_and_telemetry_parser() -> None:
     assert parsed["enabled"] is True
     assert parsed["mood"] == "curious"
     assert abs(parsed["curiosity"] - 0.69) < 1e-6
+    assert abs(parsed["grooming"] - 0.34) < 1e-6
     assert abs(parsed["energetic"] - 0.15) < 1e-6
     assert parsed["thought"] == "Stalking something interesting"
 

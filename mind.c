@@ -74,10 +74,12 @@ UpdateThoughtText(MindState *m)
         }
         break;
     case MIND_CONTENT:
-        if (m->trust > 0.75) {
-            msg = "Purring happily — feels right at home";
+        if (m->groomingActive) {
+            msg = "Tidying up fur — grooming calmly";
+        } else if (m->trust > 0.75) {
+            msg = "Purring happily — sitting right at home";
         } else {
-            msg = "Content and grooming calmly";
+            msg = "Sitting calmly and watching the screen";
         }
         break;
     case MIND_CURIOUS:
@@ -135,6 +137,7 @@ MindInit(MindState *m)
     m->attentionNeed = 0.25;
     m->boredom = 0.20;
     m->trust = 0.55;
+    m->grooming = 0.22;
 
     m->mood = MIND_CURIOUS;
     m->playOrbitSign = 1;
@@ -162,6 +165,7 @@ MindApplyStimulus(MindState *m, MindStimulus stim)
         m->attentionNeed = Clamp01(m->attentionNeed - 0.40);
         m->boredom = Clamp01(m->boredom - 0.25);
         m->arousal = Clamp01(m->arousal * 0.75 + 0.10);
+        m->grooming = Clamp01(m->grooming + 0.10);
         m->timeSinceInteractionSec = 0.0;
         if (m->mood != MIND_ZOOMIES) {
             m->mood = MIND_CONTENT;
@@ -303,6 +307,7 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
             m->nervousness = Clamp01(m->nervousness - 0.28);
             m->attentionNeed = Clamp01(m->attentionNeed - 0.32);
             m->boredom = Clamp01(m->boredom - 0.20);
+            m->grooming = Clamp01(m->grooming + 0.06);
             if (m->arousal > 0.72 && m->energy > 0.60) {
                 /* Overstimulated cat bursts into playful energy! */
                 m->arousal = Clamp01(m->arousal + 0.18);
@@ -439,7 +444,40 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
     double trustBaseline = 0.45 + 0.25 * m->cfg.boldness;
     m->trust = Clamp01(m->trust + (trustBaseline - m->trust) * 0.002 * dt);
 
+    /* Grooming need: builds slowly while awake (faster when running/playing or after a nap),
+     * and drains cleanly when actually washing/scratching so the cat mostly sits calmly when idle. */
+    if (m->wasSleeping && !p->isSleeping) {
+        m->grooming = Clamp01(m->grooming + 0.18);
+    }
+    m->wasSleeping = p->isSleeping ? 1 : 0;
+
+    if (p->isGrooming) {
+        m->grooming = Clamp01(m->grooming - 0.12 * dt);
+    } else if (!p->isSleeping) {
+        double groomRate = 0.0055;
+        if (m->mood == MIND_ZOOMIES) {
+            groomRate = 0.020;
+        } else if (p->isMoving || p->toyHitByCat) {
+            groomRate = 0.013;
+        }
+        m->grooming = Clamp01(m->grooming + groomRate * dt);
+    }
+
+    if (m->groomingActive) {
+        if (m->grooming <= 0.14 || m->nervousness >= 0.40
+            || m->mood == MIND_ZOOMIES || m->mood == MIND_PLAYFUL) {
+            m->groomingActive = 0;
+        }
+    } else {
+        if (m->grooming >= 0.62 && m->nervousness < 0.35
+            && m->mood != MIND_ZOOMIES && m->mood != MIND_NAPPING
+            && m->mood != MIND_PLAYFUL && !p->isMoving) {
+            m->groomingActive = 1;
+        }
+    }
+
     /* --- 3. Mood appraisal & selection with hysteresis --- */
+    MindMood prevMood = m->mood;
     MindMood nextMood = m->mood;
 
     /* High-priority overrides */
@@ -505,11 +543,19 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
 
     /* --- 4. Translate mood into motion & animation directives --- */
     dir = DefaultDirective(m->mood);
+    dir.wantGroom = m->groomingActive ? 1 : 0;
+    if ((nextMood != prevMood && (nextMood == MIND_NERVOUS || nextMood == MIND_ZOOMIES
+                                  || (prevMood == MIND_NAPPING && nextMood != MIND_NAPPING)))
+        || (p->toyActive && (p->toyJustSpawned || p->toyHitByCursor)
+            && (prevMood == MIND_NAPPING || prevMood == MIND_CONTENT))) {
+        dir.alertTrigger = 1;
+    }
     switch (m->mood) {
     case MIND_NAPPING:
         dir.speedMult = 0.80;
         dir.tempoMult = 1.15;
         dir.wantSleep = 1;
+        dir.wantGroom = 0;
         break;
     case MIND_CONTENT:
         dir.speedMult = 0.85;
@@ -519,14 +565,19 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
         }
         break;
     case MIND_CURIOUS:
-        /* Stalk-and-pause cadence: creep for ~1.1s, pause watchfully for ~0.65s */
+        /* Smooth stalk-and-pause cadence: creep ~2.1s, sit watchfully ~0.75s.
+         * Do not pause right in pouncing range of a toy so batting stays crisp. */
         m->stalkPhaseSec += dt;
-        if (m->stalkPhaseSec > 1.75) {
-            m->stalkPhaseSec -= 1.75;
+        if (m->stalkPhaseSec > 2.85) {
+            m->stalkPhaseSec -= 2.85;
         }
-        dir.speedMult = 0.60;
+        dir.speedMult = 0.65;
         dir.tempoMult = 1.05;
-        dir.stalkPause = (m->stalkPhaseSec > 1.10) ? 1 : 0;
+        if (p->toyActive && p->toyDist < 160.0) {
+            dir.stalkPause = 0;
+        } else {
+            dir.stalkPause = (m->stalkPhaseSec > 2.10) ? 1 : 0;
+        }
         if (p->toyActive && (p->toySpeed > 30.0 || m->toyInterestSec > 0.0 || m->curiosity > 0.48)) {
             dir.wantPlayToy = 1;
         }
@@ -593,7 +644,7 @@ MindFormatStatus(const MindState *m, char *buf, unsigned long bufSize)
     snprintf(buf, bufSize,
              "enabled=%d mood=%s energy=%.2f arousal=%.2f curiosity=%.2f "
              "nervousness=%.2f attention=%.2f boredom=%.2f trust=%.2f "
-             "play=%.2f bold=%.2f social=%.2f energetic=%.2f thought=%s\n",
+             "grooming=%.2f play=%.2f bold=%.2f social=%.2f energetic=%.2f thought=%s\n",
              m->cfg.enabled,
              MindMoodName(m->mood),
              m->energy,
@@ -603,6 +654,7 @@ MindFormatStatus(const MindState *m, char *buf, unsigned long bufSize)
              m->attentionNeed,
              m->boredom,
              m->trust,
+             m->grooming,
              m->cfg.playfulness,
              m->cfg.boldness,
              m->cfg.sociability,

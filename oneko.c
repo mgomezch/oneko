@@ -122,6 +122,7 @@ Bool    PendingMindTouch = False;
 ToyState CatToy;
 long long LastToyUpdateUsec = 0;
 long long LastPointerUsec = 0;
+long long LastAlertUsec = 0;
 long long LastMindUpdateUsec = 0;
 int     NekoMoyou = NOTDEFINED;         /*   tora       */
 int     NoShape = NOTDEFINED;           /*   noshape    */
@@ -1917,7 +1918,8 @@ HandleControlCommand(int fd, char *line)
             SendReply(fd, "OK\n");
         } else if (strcmp(st, "startle") == 0) {
             MindApplyStimulus(&CatMind, MIND_STIM_STARTLE);
-            if (!IsHidden && NekoState == NEKO_SLEEP) {
+            if (!IsHidden) {
+                LastAlertUsec = MonotonicUsec();
                 SetNekoState(NEKO_AWAKE);
             }
             SendReply(fd, "OK\n");
@@ -2997,6 +2999,35 @@ CalcDxDy()
  *      動作解析猫描画処理
  */
 
+static void
+StartMoving(Bool wakingFromSleep)
+{
+    long long now = MonotonicUsec();
+    Bool shouldAlert = False;
+
+    if (wakingFromSleep) {
+        shouldAlert = True;
+    } else if (CatMind.cfg.enabled) {
+        Bool cooldownReady = (LastAlertUsec == 0) || ((now - LastAlertUsec) >= 12000000LL);
+        if (CurrentMindDir.alertTrigger && (cooldownReady || CatMind.nervousness >= 0.75)) {
+            shouldAlert = True;
+        } else if (NekoState == NEKO_STOP && NekoStateCount >= 24 && cooldownReady
+                   && !CurrentMindDir.stalkPause && CurrentMindDir.mood != MIND_CURIOUS
+                   && CurrentMindDir.wantPlayToy == 0) {
+            shouldAlert = True;
+        }
+    } else {
+        shouldAlert = (LastAlertUsec == 0) || ((now - LastAlertUsec) >= 6000000LL);
+    }
+
+    if (shouldAlert) {
+        LastAlertUsec = now;
+        SetNekoState(NEKO_AWAKE);
+    } else {
+        NekoDirection();
+    }
+}
+
 void
 NekoThinkDraw()
 {
@@ -3051,6 +3082,7 @@ NekoThinkDraw()
         perc.maxDistanceMode = MaxDistanceMode;
         perc.isMoving = (NekoState >= NEKO_U_MOVE && NekoState <= NEKO_DR_MOVE) ? 1 : 0;
         perc.isSleeping = (NekoState == NEKO_SLEEP) ? 1 : 0;
+        perc.isGrooming = (NekoState == NEKO_JARE || NekoState == NEKO_KAKI) ? 1 : 0;
         perc.isHidden = IsHidden ? 1 : 0;
         perc.touchedCat = PendingMindTouch ? 1 : 0;
         perc.activeWindowChanged = PendingWindowNovelty ? 1 : 0;
@@ -3084,7 +3116,7 @@ NekoThinkDraw()
 
         if (CurrentMindDir.wantPlayToy > 0 && NekoState == NEKO_SLEEP
             && CurrentMindDir.wakeFromSleep && !PersistentSleep && !IsHidden) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(True);
         }
 
         if (CurrentMindDir.wantZoomies && !ZoomiesActive && !IsHidden) {
@@ -3100,17 +3132,16 @@ NekoThinkDraw()
         }
 
         if (CurrentMindDir.wantExplore && !Wandering && !ZoomiesActive && !IsHidden) {
-            Bool canStartExplore = (NekoState == NEKO_STOP || NekoState == NEKO_JARE || NekoState == NEKO_KAKI);
-            if (NekoState == NEKO_SLEEP && CurrentMindDir.wakeFromSleep) {
-                canStartExplore = True;
-            }
+            Bool fromSleep = (NekoState == NEKO_SLEEP && CurrentMindDir.wakeFromSleep);
+            Bool canStartExplore = (NekoState == NEKO_STOP || NekoState == NEKO_JARE || NekoState == NEKO_KAKI)
+                || fromSleep;
             if (canStartExplore) {
                 int tx = 0, ty = 0;
                 if (PickWanderTarget(&tx, &ty)) {
                     WanderTargetX = tx;
                     WanderTargetY = ty;
                     Wandering = True;
-                    SetNekoState(NEKO_AWAKE);
+                    StartMoving(fromSleep);
                 }
             }
         }
@@ -3129,6 +3160,8 @@ NekoThinkDraw()
         CurrentMindDir.wantZoomies = 0;
         CurrentMindDir.wantSleep = 0;
         CurrentMindDir.wakeFromSleep = 0;
+        CurrentMindDir.wantGroom = 0;
+        CurrentMindDir.alertTrigger = 0;
         CurrentMindDir.wantPlayToy = 0;
         CurrentMindDir.toyAimCursor = 0;
     }
@@ -3232,8 +3265,9 @@ NekoThinkDraw()
 
     switch (NekoState) {
     case NEKO_STOP:
+        /* Sitting calmly: default awake idle state. */
         if (IsNekoMoveStart()) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(False);
             break;
         }
         if (NekoStateCount < NEKO_STOP_TIME) {
@@ -3252,40 +3286,54 @@ NekoThinkDraw()
                    || (ToFocus && (theTarget != None || ExternalFocusValid)
                        &&  NekoY < MouseY - BITMAP_HEIGHT * ScaleFactor)){
             SetNekoState(NEKO_D_TOGI);
+        } else if (CatMind.cfg.enabled) {
+            if (CurrentMindDir.wantSleep) {
+                SetNekoState(NEKO_AKUBI);
+            } else if (CurrentMindDir.wantGroom) {
+                SetNekoState(NEKO_JARE);
+            }
+            /* Otherwise remain peacefully Sitting in NEKO_STOP. */
         } else {
             SetNekoState(NEKO_JARE);
         }
         break;
     case NEKO_JARE:
         if (IsNekoMoveStart()) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(False);
             break;
         }
         if (NekoStateCount < NEKO_JARE_TIME) {
+            break;
+        }
+        if (CatMind.cfg.enabled && !CurrentMindDir.wantGroom) {
+            SetNekoState(NEKO_STOP);
             break;
         }
         SetNekoState(NEKO_KAKI);
         break;
     case NEKO_KAKI:
         if (IsNekoMoveStart()) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(False);
             break;
         }
         if (NekoStateCount < NEKO_KAKI_TIME) {
             break;
         }
-        if (CatMind.cfg.enabled && !CurrentMindDir.wantSleep
-            && (CurrentMindDir.wantAttention || CurrentMindDir.mood == MIND_CONTENT
-                || CatMind.energy > (0.35 + 0.30 * (1.0 - CatMind.cfg.energetic)))) {
-            /* Stay awake (grooming/pawing) until mind actually feels sleepy. */
-            SetNekoState(NEKO_JARE);
+        if (CatMind.cfg.enabled) {
+            if (CurrentMindDir.wantSleep) {
+                SetNekoState(NEKO_AKUBI);
+            } else if (CurrentMindDir.wantGroom) {
+                SetNekoState(NEKO_JARE);
+            } else {
+                SetNekoState(NEKO_STOP);
+            }
             break;
         }
         SetNekoState(NEKO_AKUBI);
         break;
     case NEKO_AKUBI:
         if (IsNekoMoveStart()) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(False);
             break;
         }
         if (NekoStateCount < NEKO_AKUBI_TIME) {
@@ -3295,7 +3343,7 @@ NekoThinkDraw()
         break;
     case NEKO_SLEEP:
         if (IsNekoMoveStart()) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(True);
             break;
         }
         if (WanderEnabled && !IsHidden && NextWanderUsec > 0
@@ -3305,7 +3353,7 @@ NekoThinkDraw()
                 WanderTargetX = tx;
                 WanderTargetY = ty;
                 Wandering = True;
-                SetNekoState(NEKO_AWAKE);
+                StartMoving(True);
             } else {
                 ScheduleNextWander();
             }
@@ -3339,10 +3387,14 @@ NekoThinkDraw()
     case NEKO_L_TOGI:
     case NEKO_R_TOGI:
         if (IsNekoMoveStart()) {
-            SetNekoState(NEKO_AWAKE);
+            StartMoving(False);
             break;
         }
         if (NekoStateCount < NEKO_TOGI_TIME) {
+            break;
+        }
+        if (CatMind.cfg.enabled && !CurrentMindDir.wantGroom) {
+            SetNekoState(NEKO_STOP);
             break;
         }
         SetNekoState(NEKO_KAKI);

@@ -107,6 +107,7 @@ MIND_DRIVE_SPECS = [
     ("attention", "Attention need"),
     ("boredom", "Boredom"),
     ("trust", "Trust"),
+    ("grooming", "Grooming need"),
 ]
 
 MIND_MOOD_LABELS = {
@@ -217,6 +218,7 @@ def parse_mind_status(line: str) -> Optional[Dict[str, Any]]:
         "attention",
         "boredom",
         "trust",
+        "grooming",
         "play",
         "bold",
         "social",
