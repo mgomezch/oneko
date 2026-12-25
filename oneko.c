@@ -1899,8 +1899,10 @@ HandleControlCommand(int fd, char *line)
         SendReply(fd, "OK\n");
     } else if (strncmp(line, "MIND_CONFIG ", 12) == 0) {
         int en = 1, playP = 55, boldP = 55, socP = 55;
-        if (sscanf(line + 12, "%d %d %d %d", &en, &playP, &boldP, &socP) == 4) {
-            MindSetConfig(&CatMind, en, playP, boldP, socP);
+        int enerP = (int)lround(CatMind.cfg.energetic * 100.0);
+        int parsed = sscanf(line + 12, "%d %d %d %d %d", &en, &playP, &boldP, &socP, &enerP);
+        if (parsed == 4 || parsed == 5) {
+            MindSetConfig(&CatMind, en, playP, boldP, socP, enerP);
             SendReply(fd, "OK\n");
         } else {
             SendReply(fd, "ERR invalid MIND_CONFIG\n");
@@ -3272,8 +3274,10 @@ NekoThinkDraw()
         if (NekoStateCount < NEKO_KAKI_TIME) {
             break;
         }
-        if (CatMind.cfg.enabled && (CurrentMindDir.wantAttention || CurrentMindDir.mood == MIND_CONTENT)) {
-            /* Attention-seeking or content cats keep playfully pawing/grooming instead of nodding off. */
+        if (CatMind.cfg.enabled && !CurrentMindDir.wantSleep
+            && (CurrentMindDir.wantAttention || CurrentMindDir.mood == MIND_CONTENT
+                || CatMind.energy > (0.35 + 0.30 * (1.0 - CatMind.cfg.energetic)))) {
+            /* Stay awake (grooming/pawing) until mind actually feels sleepy. */
             SetNekoState(NEKO_JARE);
             break;
         }
@@ -3936,6 +3940,15 @@ GetArguments(argc, argv, theDisplayName)
         CatMind.cfg.sociability = (double)ClampInt(atoi(argv[ArgCounter]), 0, 100) / 100.0;
       } else {
         fprintf(stderr, "%s: -mind-sociability option error.\n", ProgramName);
+        exit(1);
+      }
+    }
+    else if (strcmp(argv[ArgCounter], "-mind-energy") == 0) {
+      ArgCounter++;
+      if (ArgCounter < argc) {
+        CatMind.cfg.energetic = (double)ClampInt(atoi(argv[ArgCounter]), 0, 100) / 100.0;
+      } else {
+        fprintf(stderr, "%s: -mind-energy option error.\n", ProgramName);
         exit(1);
       }
     }

@@ -24,6 +24,7 @@ typedef struct {
     double playfulness;   /* 0.0 .. 1.0 */
     double boldness;      /* 0.0 .. 1.0 */
     double sociability;   /* 0.0 .. 1.0 */
+    double energetic;     /* 0.0 .. 1.0: slows drain, speeds nap recovery, raises awake ratio */
 } MindConfig;
 
 typedef struct {
@@ -110,7 +111,7 @@ typedef struct {
 } MindState;
 
 void MindInit(MindState *m);
-void MindSetConfig(MindState *m, int enabled, int playfulnessPct, int boldnessPct, int sociabilityPct);
+void MindSetConfig(MindState *m, int enabled, int playfulnessPct, int boldnessPct, int sociabilityPct, int energeticPct);
 void MindApplyStimulus(MindState *m, MindStimulus stim);
 MindDirective MindUpdate(MindState *m, const MindPercept *p, double dtSec);
 const char *MindMoodName(MindMood mood);

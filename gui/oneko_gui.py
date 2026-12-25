@@ -91,11 +91,12 @@ COLOR_PRESETS = [
 ]
 
 MIND_PRESETS = [
-    ("Balanced", 55, 55, 55, "A bit of everything: curious, playful, and moderately bold."),
-    ("Shy & skittish", 45, 15, 35, "Startles easily, keeps extra distance, warms up slowly."),
-    ("Chaos gremlin", 95, 85, 65, "High-energy mischief, frequent zoomies, fearless play."),
-    ("Clingy cuddlebug", 60, 75, 95, "Craves attention, trusts quickly, loves lingering nearby."),
-    ("Aloof observer", 30, 70, 20, "Independent and calm; watches quietly and strolls on its own terms."),
+    ("Balanced", 55, 55, 55, 55, "A bit of everything: curious, playful, and moderately bold."),
+    ("Shy & skittish", 45, 15, 35, 45, "Startles easily, keeps extra distance, warms up slowly."),
+    ("Chaos gremlin", 95, 85, 65, 95, "High-energy mischief, short naps, frequent zoomies, fearless play."),
+    ("Clingy cuddlebug", 60, 75, 95, 60, "Craves attention, trusts quickly, loves lingering nearby."),
+    ("Aloof observer", 30, 70, 20, 40, "Independent and calm; watches quietly and strolls on its own terms."),
+    ("Sleepy loaf", 25, 60, 45, 15, "Tires quickly, takes long cozy naps, and wakes up leisurely."),
 ]
 
 MIND_DRIVE_SPECS = [
@@ -147,6 +148,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mind_playfulness": 55,
     "mind_boldness": 55,
     "mind_sociability": 55,
+    "mind_energy": 55,
     "toys_enabled": True,
     "toys_min_min": 4,
     "toys_max_min": 12,
@@ -218,6 +220,7 @@ def parse_mind_status(line: str) -> Optional[Dict[str, Any]]:
         "play",
         "bold",
         "social",
+        "energetic",
     }
     for token in prefix.split():
         if "=" not in token:
@@ -383,6 +386,7 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out["mind_playfulness"] = max(0, min(100, int(out["mind_playfulness"])))
     out["mind_boldness"] = max(0, min(100, int(out["mind_boldness"])))
     out["mind_sociability"] = max(0, min(100, int(out["mind_sociability"])))
+    out["mind_energy"] = max(0, min(100, int(out["mind_energy"])))
     out["toys_enabled"] = bool(out["toys_enabled"])
     out["toys_min_min"] = max(1, min(1440, int(out["toys_min_min"])))
     out["toys_max_min"] = max(out["toys_min_min"], min(1440, int(out["toys_max_min"])))
@@ -500,6 +504,8 @@ def build_oneko_args(
                 str(int(cfg["mind_boldness"])),
                 "-mind-sociability",
                 str(int(cfg["mind_sociability"])),
+                "-mind-energy",
+                str(int(cfg["mind_energy"])),
             ]
         )
     else:
@@ -913,7 +919,8 @@ class OnekoController(QObject):
             f"{1 if cfg['mind_enabled'] else 0} "
             f"{int(cfg['mind_playfulness'])} "
             f"{int(cfg['mind_boldness'])} "
-            f"{int(cfg['mind_sociability'])}"
+            f"{int(cfg['mind_sociability'])} "
+            f"{int(cfg['mind_energy'])}"
         )
 
     def send_mind_stimulus(self, stimulus: str) -> None:
@@ -1096,6 +1103,7 @@ class OnekoController(QObject):
             "mind_playfulness",
             "mind_boldness",
             "mind_sociability",
+            "mind_energy",
             "toys_enabled",
             "toys_min_min",
             "toys_max_min",
@@ -1906,11 +1914,15 @@ class SettingsDialog(QDialog):
         presets_grid.setContentsMargins(0, 0, 0, 0)
         presets_grid.setSpacing(6)
         self._mind_preset_btns: List[QPushButton] = []
-        for idx, (label, play, bold, social, tip) in enumerate(MIND_PRESETS):
+        for idx, (label, play, bold, social, energy, tip) in enumerate(MIND_PRESETS):
             btn = QPushButton(label)
-            btn.setToolTip(f"{tip}\nPlayfulness {play}%, Boldness {bold}%, Sociability {social}%")
+            btn.setToolTip(
+                f"{tip}\nPlayfulness {play}%, Boldness {bold}%, Sociability {social}%, Activity {energy}%"
+            )
             btn.clicked.connect(
-                lambda _c=False, p=play, b=bold, s=social: self._apply_mind_preset(p, b, s)
+                lambda _c=False, p=play, b=bold, s=social, e=energy: self._apply_mind_preset(
+                    p, b, s, e
+                )
             )
             presets_grid.addWidget(btn, idx // 3, idx % 3)
             self._mind_preset_btns.append(btn)
@@ -1933,6 +1945,11 @@ class SettingsDialog(QDialog):
                 "social",
                 "Sociability:",
                 "Builds desire for attention/interaction and warms up trust faster.",
+            ),
+            (
+                "energy",
+                "Activity level:",
+                "How energetic the cat is: higher values slow energy drain while awake, speed up nap recovery, and spend more time awake vs sleeping.",
             ),
         ]
         for key, label, tip in trait_rows:
@@ -2193,7 +2210,7 @@ class SettingsDialog(QDialog):
         en = self._mind_enabled_check.isChecked()
         for btn in self._mind_preset_btns:
             btn.setEnabled(en)
-        for key in ("play", "bold", "social"):
+        for key in ("play", "bold", "social", "energy"):
             self._mind_trait_sliders[key].setEnabled(en)
             self._mind_trait_spins[key].setEnabled(en)
 
@@ -2204,10 +2221,11 @@ class SettingsDialog(QDialog):
             slider.setValue(value)
             slider.blockSignals(False)
 
-    def _apply_mind_preset(self, play: int, bold: int, social: int) -> None:
+    def _apply_mind_preset(self, play: int, bold: int, social: int, energy: int = 55) -> None:
         self._mind_trait_spins["play"].setValue(play)
         self._mind_trait_spins["bold"].setValue(bold)
         self._mind_trait_spins["social"].setValue(social)
+        self._mind_trait_spins["energy"].setValue(energy)
 
     def _on_mind_stimulus(self, stimulus: str) -> None:
         self._controller.send_mind_stimulus(stimulus)
@@ -2278,6 +2296,8 @@ class SettingsDialog(QDialog):
         self._mind_trait_sliders["bold"].setValue(int(cfg["mind_boldness"]))
         self._mind_trait_spins["social"].setValue(int(cfg["mind_sociability"]))
         self._mind_trait_sliders["social"].setValue(int(cfg["mind_sociability"]))
+        self._mind_trait_spins["energy"].setValue(int(cfg["mind_energy"]))
+        self._mind_trait_sliders["energy"].setValue(int(cfg["mind_energy"]))
         self._on_mind_ui_changed()
         self._toys_check.setChecked(bool(cfg["toys_enabled"]))
         self._toys_min_spin.blockSignals(True)
@@ -2348,6 +2368,7 @@ class SettingsDialog(QDialog):
                 "mind_playfulness": self._mind_trait_spins["play"].value(),
                 "mind_boldness": self._mind_trait_spins["bold"].value(),
                 "mind_sociability": self._mind_trait_spins["social"].value(),
+                "mind_energy": self._mind_trait_spins["energy"].value(),
                 "toys_enabled": self._toys_check.isChecked(),
                 "toys_min_min": self._toys_min_spin.value(),
                 "toys_max_min": self._toys_max_spin.value(),

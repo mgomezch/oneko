@@ -295,19 +295,27 @@ def test_mind_config_cli_args_and_telemetry_parser() -> None:
     assert cfg["mind_playfulness"] == 55
     assert cfg["mind_boldness"] == 55
     assert cfg["mind_sociability"] == 55
+    assert cfg["mind_energy"] == 55
 
     clamped = oneko_gui.sanitize_config(
-        {"mind_playfulness": 250, "mind_boldness": -10, "mind_sociability": 88}
+        {
+            "mind_playfulness": 250,
+            "mind_boldness": -10,
+            "mind_sociability": 88,
+            "mind_energy": 15,
+        }
     )
     assert clamped["mind_playfulness"] == 100
     assert clamped["mind_boldness"] == 0
     assert clamped["mind_sociability"] == 88
+    assert clamped["mind_energy"] == 15
 
     args = oneko_gui.build_oneko_args(clamped, sock)
     assert "-mind" in args
     assert args[args.index("-mind-playfulness") + 1] == "100"
     assert args[args.index("-mind-boldness") + 1] == "0"
     assert args[args.index("-mind-sociability") + 1] == "88"
+    assert args[args.index("-mind-energy") + 1] == "15"
 
     off_args = oneko_gui.build_oneko_args(
         oneko_gui.sanitize_config({"mind_enabled": False}), sock
@@ -318,13 +326,14 @@ def test_mind_config_cli_args_and_telemetry_parser() -> None:
     sample = (
         "enabled=1 mood=curious energy=0.74 arousal=0.38 curiosity=0.69 "
         "nervousness=0.12 attention=0.31 boredom=0.25 trust=0.62 "
-        "play=0.55 bold=0.55 social=0.55 thought=Stalking something interesting"
+        "play=0.55 bold=0.55 social=0.55 energetic=0.15 thought=Stalking something interesting"
     )
     parsed = oneko_gui.parse_mind_status(sample)
     assert parsed is not None
     assert parsed["enabled"] is True
     assert parsed["mood"] == "curious"
     assert abs(parsed["curiosity"] - 0.69) < 1e-6
+    assert abs(parsed["energetic"] - 0.15) < 1e-6
     assert parsed["thought"] == "Stalking something interesting"
 
     assert oneko_gui.parse_mind_status("") is None

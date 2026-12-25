@@ -126,6 +126,7 @@ MindInit(MindState *m)
     m->cfg.playfulness = 0.55;
     m->cfg.boldness = 0.55;
     m->cfg.sociability = 0.55;
+    m->cfg.energetic = 0.55;
 
     m->energy = 0.65;
     m->arousal = 0.30;
@@ -142,12 +143,13 @@ MindInit(MindState *m)
 }
 
 void
-MindSetConfig(MindState *m, int enabled, int playfulnessPct, int boldnessPct, int sociabilityPct)
+MindSetConfig(MindState *m, int enabled, int playfulnessPct, int boldnessPct, int sociabilityPct, int energeticPct)
 {
     m->cfg.enabled = enabled ? 1 : 0;
     m->cfg.playfulness = Clamp01((double)playfulnessPct / 100.0);
     m->cfg.boldness = Clamp01((double)boldnessPct / 100.0);
     m->cfg.sociability = Clamp01((double)sociabilityPct / 100.0);
+    m->cfg.energetic = Clamp01((double)energeticPct / 100.0);
 }
 
 void
@@ -232,6 +234,11 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
     double playF = 0.55 + 0.90 * m->cfg.playfulness;
     double boldF = 0.55 + 0.90 * m->cfg.boldness;
     double socF  = 0.55 + 0.90 * m->cfg.sociability;
+    double ener  = Clamp01(m->cfg.energetic);
+    double drainMult    = 2.25 - 1.75 * ener;  /* 2.25x at 0%, 1.29x at 55%, 0.50x at 100% */
+    double rechargeMult = 0.25 + 2.00 * ener;  /* 0.25x at 0%, 1.35x at 55%, 2.25x at 100% */
+    double wakeEnergyThresh = 0.92 - 0.32 * ener; /* 0.92 at 0%, 0.74 at 55%, 0.60 at 100% */
+    double sleepBias = (0.60 - ener) * 0.42;
 
     /* --- 1. Sensory perception --- */
     double speed = 0.0;
@@ -362,7 +369,7 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
             m->toyInterestSec = 5.0;
             m->boredom = Clamp01(m->boredom - 0.16);
             m->arousal = Clamp01(m->arousal + 0.07);
-            m->energy = Clamp01(m->energy - 0.025);
+            m->energy = Clamp01(m->energy - 0.025 * drainMult);
         }
         if (p->toySpeed > 45.0 && m->nervousness < 0.50) {
             m->curiosity = Clamp01(m->curiosity + 0.09 * dt);
@@ -377,25 +384,27 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
     /* --- 2. Homeostatic drive dynamics --- */
     if (m->mood == MIND_ZOOMIES) {
         double dur = p->zoomiesDurationSec > 3 ? (double)p->zoomiesDurationSec : 15.0;
-        m->energy = Clamp01(m->energy - (0.68 / dur) * dt);
+        double zoomDrain = (0.68 / dur) * (0.65 + 0.35 * drainMult);
+        m->energy = Clamp01(m->energy - zoomDrain * dt);
         m->boredom = Clamp01(m->boredom - 0.16 * dt);
         m->arousal = Clamp01(m->arousal - 0.02 * dt);
     } else if (p->isSleeping || m->mood == MIND_NAPPING) {
-        m->energy = Clamp01(m->energy + 0.016 * playF * dt);
+        m->energy = Clamp01(m->energy + 0.014 * rechargeMult * dt);
         m->arousal = Clamp01(m->arousal - 0.06 * dt);
         m->curiosity = Clamp01(m->curiosity - 0.02 * dt);
-        if (m->energy > 0.75) {
-            m->boredom = Clamp01(m->boredom + 0.009 * playF * dt);
+        if (m->energy > wakeEnergyThresh) {
+            m->boredom = Clamp01(m->boredom + 0.010 * (0.40 + 1.20 * ener) * playF * dt);
         }
     } else if (p->isMoving) {
-        double drain = (m->mood == MIND_PLAYFUL || m->mood == MIND_NERVOUS) ? 0.016 : 0.008;
-        m->energy = Clamp01(m->energy - drain * dt);
+        double drain = (m->mood == MIND_PLAYFUL || m->mood == MIND_NERVOUS) ? 0.014 : 0.007;
+        m->energy = Clamp01(m->energy - drain * drainMult * dt);
         m->boredom = Clamp01(m->boredom - 0.05 * dt);
     } else {
-        /* Awake resting */
-        m->energy = Clamp01(m->energy + 0.004 * dt);
+        /* Awake resting: gradually grows drowsy below high activity; top-activity cats hold stamina */
+        double restDelta = (ener - 0.78) * 0.007;
+        m->energy = Clamp01(m->energy + restDelta * dt);
         if (m->timeSinceInteractionSec > 6.0) {
-            m->boredom = Clamp01(m->boredom + 0.013 * playF * dt);
+            m->boredom = Clamp01(m->boredom + 0.013 * (0.55 + 0.90 * ener) * playF * dt);
         }
     }
 
@@ -445,7 +454,7 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
     } else {
         /* Emergent hydraulic zoomies check */
         double minCooldown = p->zoomiesMinSec > 10 ? (double)p->zoomiesMinSec * 0.55 : (double)p->zoomiesMinSec;
-        double zoomPressure = m->energy * (0.55 * m->boredom + 0.45 * m->arousal) * playF;
+        double zoomPressure = m->energy * (0.55 * m->boredom + 0.45 * m->arousal) * playF * (0.60 + 0.80 * ener);
         if (p->zoomiesAllowed
             && m->timeSinceZoomiesSec >= minCooldown
             && m->energy >= 0.72
@@ -460,14 +469,14 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
             /* Score candidate moods */
             double scores[8];
             double toyPlayBoost = (p->toyActive && (m->toyInterestSec > 0.0 || p->toySpeed > 75.0)) ? 1.0 : 0.0;
-            scores[MIND_NAPPING]   = (1.0 - m->energy) * 0.85 + (1.0 - m->arousal) * 0.35 - m->wiggleScore * 0.6 - toyPlayBoost * 0.35;
+            scores[MIND_NAPPING]   = (1.0 - m->energy) * 0.90 + (1.0 - m->arousal) * 0.35 + sleepBias - m->wiggleScore * 0.6 - toyPlayBoost * 0.35;
             scores[MIND_CONTENT]   = m->trust * 0.45 + (1.0 - m->arousal) * 0.35 + (1.0 - m->boredom) * 0.25 - m->nervousness * 0.6;
             scores[MIND_CURIOUS]   = m->curiosity * 0.90 + m->energy * 0.20 + toyPlayBoost * 0.18 - m->nervousness * 0.55;
             scores[MIND_PLAYFUL]   = (m->wiggleScore * 0.70 + m->arousal * 0.45 + m->energy * 0.35 + toyPlayBoost * 0.36) * playF - m->nervousness * 0.65;
             scores[MIND_ATTENTION] = m->attentionNeed * 0.85 * socF + m->trust * 0.25 - m->nervousness * 0.60 - (1.0 - m->energy) * 0.35;
             scores[MIND_NERVOUS]   = m->nervousness * 1.25;
             scores[MIND_EXPLORING] = p->wanderAllowed
-                ? (m->boredom * 0.75 + m->energy * 0.35 - m->nervousness * 0.45)
+                ? (m->boredom * 0.75 + m->energy * 0.35 + (ener - 0.50) * 0.18 - m->nervousness * 0.45)
                 : -1.0;
             scores[MIND_ZOOMIES]   = -1.0; /* handled by hydraulic gate above */
 
@@ -560,7 +569,7 @@ MindUpdate(MindState *m, const MindPercept *p, double dtSec)
         if (p->toyActive && m->energy > 0.38 && (p->toySpeed > 35.0 || m->toyInterestSec > 0.0 || m->cfg.playfulness > 0.45)) {
             dir.wantPlayToy = 1;
         }
-        dir.wakeFromSleep = (m->energy > 0.78 && m->boredom > 0.45) ? 1 : 0;
+        dir.wakeFromSleep = (m->energy > wakeEnergyThresh && m->boredom > (0.55 - 0.25 * ener)) ? 1 : 0;
         break;
     case MIND_ZOOMIES:
         dir.speedMult = 1.65;
@@ -584,7 +593,7 @@ MindFormatStatus(const MindState *m, char *buf, unsigned long bufSize)
     snprintf(buf, bufSize,
              "enabled=%d mood=%s energy=%.2f arousal=%.2f curiosity=%.2f "
              "nervousness=%.2f attention=%.2f boredom=%.2f trust=%.2f "
-             "play=%.2f bold=%.2f social=%.2f thought=%s\n",
+             "play=%.2f bold=%.2f social=%.2f energetic=%.2f thought=%s\n",
              m->cfg.enabled,
              MindMoodName(m->mood),
              m->energy,
@@ -597,5 +606,6 @@ MindFormatStatus(const MindState *m, char *buf, unsigned long bufSize)
              m->cfg.playfulness,
              m->cfg.boldness,
              m->cfg.sociability,
+             m->cfg.energetic,
              m->thought);
 }
